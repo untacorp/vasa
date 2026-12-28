@@ -1,0 +1,10 @@
+/// `vasa.diff`: pure schema migration diff planner and SQL DDL generator.
+Package {
+    name: "vasa.diff"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "vasa.schema" }
+    ]
+}

@@ -1,0 +1,235 @@
+/// CLI entrypoint for `vasa`.
+namespace vasa.cli
+
+pub const VERSION: str = "0.1.0"
+
+@derive(cli.Command)
+@cli.Command(
+    name: "vasa",
+    version: "0.1.0",
+    about: "Declarative schema validation, migration diffing, and SQL codegen for Blood",
+)
+pub struct RootArgs {
+    @cli.Command(positional: true, value_name: "COMMAND", help: "Subcommand: validate | diff | generate")
+    pub command: str
+}
+
+@derive(cli.Command)
+@cli.Command(
+    name: "vasa validate",
+    version: "0.1.0",
+    about: "Parse and validate invariants of a .vasa schema file",
+)
+pub struct ValidateArgs {
+    @cli.Command(positional: true, value_name: "SCHEMA", help: "Path to the .vasa schema file")
+    pub schema: str
+}
+
+@derive(cli.Command)
+@cli.Command(
+    name: "vasa diff",
+    version: "0.1.0",
+    about: "Compute forward SQL migration diff between two .vasa schema files",
+)
+pub struct DiffArgs {
+    @cli.Command(positional: true, value_name: "OLD", help: "Previous .vasa schema path")
+    pub old_path: str
+
+    @cli.Command(positional: true, value_name: "NEW", help: "Target .vasa schema path")
+    pub new_path: str
+
+    @cli.Command(long: "dialect", value_name: "DIALECT", default: "sqlite", help: "Target SQL dialect: sqlite or postgres")
+    pub dialect: str = "sqlite"
+}
+
+@derive(cli.Command)
+@cli.Command(
+    name: "vasa generate",
+    version: "0.1.0",
+    about: "Generate Blood pkg/sql models and sql.Migration constant from a .vasa schema",
+)
+pub struct GenerateArgs {
+    @cli.Command(positional: true, value_name: "SCHEMA", help: "Path to the .vasa schema file")
+    pub schema: str
+
+    @cli.Command(short: "n", long: "namespace", value_name: "NS", default: "db.schema", help: "Generated Blood namespace")
+    pub target_namespace: str = "db.schema"
+
+    @cli.Command(long: "dialect", value_name: "DIALECT", default: "sqlite", help: "Target SQL dialect: sqlite or postgres")
+    pub dialect: str = "sqlite"
+
+    @cli.Command(long: "version-num", value_name: "N", default: "1", help: "Migration numeric version")
+    pub migration_version: i64 = 1
+
+    @cli.Command(long: "name", value_name: "NAME", default: "init", help: "Migration descriptive name")
+    pub migration_name: str = "init"
+
+    @cli.Command(short: "o", long: "output", value_name: "FILE", help: "Write generated Blood file to FILE (prints to stdout if omitted)")
+    pub output: Option<str>
+}
+
+priv fn tail_args(raw: Vec<str>, from: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    for i in from..raw.len() {
+        out.push(raw[i].clone())
+    }
+    out
+}
+
+priv fn read_schema_file(path: str) -> Option<vasa.schema.Schema> needs { std.sys.Fs, std.sys.Stdio } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("vasa: failed reading `${path}`: ${kind}")
+            return .None
+        }
+        std.Malformed => {
+            std.sys.Stdio.eprintln("vasa: `${path}` is not valid UTF-8")
+            return .None
+        }
+    }
+    let parsed = vasa.schema.parse_schema_dsl(text) catch {
+        err => {
+            std.sys.Stdio.eprintln("vasa: schema error in `${path}`: ${vasa.schema.Error.describe(err)}")
+            return .None
+        }
+    }
+    .Some(parsed)
+}
+
+priv fn report_cli_usage(u: cli.Usage, footer: str) -> u8 needs { std.sys.Stdio } {
+    match u.kind {
+        .Help | .Version | .Completion { .. } => {
+            let msg = if (u.kind is .Help) && !footer.is_empty() {
+                "${u.message}\n${footer}"
+            } else {
+                u.message
+            }
+            std.sys.Stdio.write_out(msg) catch {
+                std.sys.IoError { kind, .. } => {
+                    std.sys.Stdio.eprintln("vasa: failed writing stdout: ${kind}")
+                    return 1u8
+                }
+            }
+        }
+        .Error => std.sys.Stdio.eprintln(u.message)
+    }
+    u.code
+}
+
+pub fn run_validate(args: ValidateArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(s) = read_schema_file(args.schema) else { return 1u8 }
+    std.sys.Stdio.write_out("vasa ok: ${s.models.len()} model(s) validated in ${args.schema}\n") catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("vasa: failed writing stdout: ${kind}")
+            return 1u8
+        }
+    }
+    0u8
+}
+
+pub fn run_diff(args: DiffArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let dialect = vasa.schema.Dialect.parse(args.dialect) catch {
+        err => {
+            std.sys.Stdio.eprintln("vasa: ${vasa.schema.Error.describe(err)}")
+            return 2u8
+        }
+    }
+    let .Some(old_s) = read_schema_file(args.old_path) else { return 1u8 }
+    let .Some(new_s) = read_schema_file(args.new_path) else { return 1u8 }
+    let plan = vasa.diff.diff_schemas(old_s, new_s, dialect) catch {
+        err => {
+            std.sys.Stdio.eprintln("vasa: ${vasa.schema.Error.describe(err)}")
+            return 1u8
+        }
+    }
+    for w in plan.warnings {
+        std.sys.Stdio.eprintln("vasa warning (${w.target}): ${w.message}")
+    }
+    std.sys.Stdio.write_out("${plan.sql}\n") catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("vasa: failed writing stdout: ${kind}")
+            return 1u8
+        }
+    }
+    0u8
+}
+
+pub fn run_generate(args: GenerateArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let dialect = vasa.schema.Dialect.parse(args.dialect) catch {
+        err => {
+            std.sys.Stdio.eprintln("vasa: ${vasa.schema.Error.describe(err)}")
+            return 2u8
+        }
+    }
+    let .Some(s) = read_schema_file(args.schema) else { return 1u8 }
+    let code = vasa.codegen.generate_blood_schema(s, vasa.codegen.EmitOptions {
+        target_namespace: args.target_namespace.clone(),
+        dialect,
+        migration_version: args.migration_version,
+        migration_name: args.migration_name.clone(),
+    }) catch {
+        err => {
+            std.sys.Stdio.eprintln("vasa: ${vasa.schema.Error.describe(err)}")
+            return 1u8
+        }
+    }
+    match args.output {
+        .Some(out_path) => std.sys.write_text(out_path, code) catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("vasa: failed writing `${path}`: ${kind}")
+                return 1u8
+            }
+        }
+        .None => std.sys.Stdio.write_out(code) catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("vasa: failed writing stdout: ${kind}")
+                return 1u8
+            }
+        }
+    }
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+        std.sys.SystemStdio,
+    } {
+        let raw_args = std.os.args()
+        if raw_args.len() > 0 && raw_args[0] == "validate" {
+            let parsed = try {
+                cli.parse_versioned<ValidateArgs>("vasa validate", VERSION, tail_args(raw_args, 1))?
+            } catch {
+                u => return report_cli_usage(u, "")
+            }
+            return run_validate(parsed)
+        }
+        if raw_args.len() > 0 && raw_args[0] == "diff" {
+            let parsed = try {
+                cli.parse_versioned<DiffArgs>("vasa diff", VERSION, tail_args(raw_args, 1))?
+            } catch {
+                u => return report_cli_usage(u, "")
+            }
+            return run_diff(parsed)
+        }
+        if raw_args.len() > 0 && raw_args[0] == "generate" {
+            let parsed = try {
+                cli.parse_versioned<GenerateArgs>("vasa generate", VERSION, tail_args(raw_args, 1))?
+            } catch {
+                u => return report_cli_usage(u, "")
+            }
+            return run_generate(parsed)
+        }
+        let parsed = try {
+            cli.parse_versioned<RootArgs>("vasa", VERSION, raw_args)?
+        } catch {
+            u => return report_cli_usage(
+                u,
+                "Subcommands:\n  validate <SCHEMA>               Validate a .vasa schema file\n  diff <OLD> <NEW> [OPTIONS]      Compute SQL migration diff\n  generate <SCHEMA> [OPTIONS]     Emit Blood pkg/sql models and migration\n",
+            )
+        }
+        std.sys.Stdio.eprintln("vasa: unknown subcommand `${parsed.command}` (try `vasa --help`)")
+        2u8
+    }
+}
