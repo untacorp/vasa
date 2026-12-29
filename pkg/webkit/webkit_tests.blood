@@ -1,0 +1,39 @@
+namespace vasa.webkit
+
+test "run_app dispatches IPC requests through WebViewHost.Fake headlessly" {
+    let fake = std.sync.Shared.new_mutex(FakeHostState {
+        incoming_ipc: [
+            "{\"id\":1,\"cmd\":\"greet\",\"payload\":\"Vasa\"}",
+            "{\"id\":2,\"cmd\":\"exec\",\"payload\":\"rm -rf /\"}",
+        ],
+    })
+    defer std.sync.Shared.release_mutex(move fake)
+
+    let config = vasa.core.WindowConfig { title: "Headless Test", width: 800, height: 600 }
+    let policy = vasa.core.CapabilityPolicy { allow_all: false, allowed_cmds: ["greet"] }
+    let handle = fake.share()
+    defer std.sync.Shared.release_mutex(move handle)
+
+    provide { WebViewHost.Fake(handle) } {
+        run_app(config, .Html("<h1>hi</h1>"), policy) { cmd, payload =>
+            if cmd == "greet" {
+                .Ok("Welcome ${payload}")
+            } else {
+                .Err("unknown command ${cmd}")
+            }
+        } catch {
+            err => assert vasa.core.Error.describe(err) == ""
+        }
+    }
+
+    fake.with_mutex { st =>
+        assert st.opened_titles.len() == 1
+        assert st.opened_titles[0] == "Headless Test"
+        assert st.loaded_sources.len() == 1
+        assert st.loaded_sources[0] == "html:<h1>hi</h1>"
+        assert st.evaled_scripts.len() == 2
+        assert st.evaled_scripts[0].contains("\"ok\":true") && st.evaled_scripts[0].contains("Welcome Vasa")
+        assert st.evaled_scripts[1].contains("\"ok\":false") && st.evaled_scripts[1].contains("capability denied")
+        assert st.closed
+    }
+}

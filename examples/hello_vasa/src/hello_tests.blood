@@ -1,0 +1,32 @@
+namespace hello_vasa
+
+test "hello_vasa routes greet and ping IPC commands headlessly" {
+    let fake = std.sync.Shared.new_mutex(vasa.webkit.FakeHostState {
+        incoming_ipc: [
+            "{\"id\":10,\"cmd\":\"greet\",\"payload\":\"Vasa\"}",
+            "{\"id\":11,\"cmd\":\"ping\",\"payload\":\"\"}",
+            "{\"id\":12,\"cmd\":\"secret\",\"payload\":\"x\"}",
+        ],
+    })
+    defer std.sync.Shared.release_mutex(move fake)
+
+    let h = fake.share()
+    defer std.sync.Shared.release_mutex(move h)
+    let config = vasa.core.WindowConfig { title: "Test Vasa", width: 800, height: 600 }
+    provide {
+        vasa.webkit.WebViewHost.Fake(h),
+        std.sys.SystemStdio,
+    } {
+        let rc = run_with_host(config)
+        assert rc == 0u8
+    }
+
+    fake.with_mutex { st =>
+        assert st.opened_titles[0] == "Test Vasa"
+        assert st.evaled_scripts.len() == 3
+        assert st.evaled_scripts[0].contains("Hello from Blood 0.0.25 -> Vasa!")
+        assert st.evaled_scripts[1].contains("pong")
+        assert st.evaled_scripts[2].contains("capability denied")
+        assert st.closed
+    }
+}

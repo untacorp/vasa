@@ -1,0 +1,58 @@
+/// Validated window configuration, initial content source, and core framework errors.
+namespace vasa.core
+
+pub enum Error {
+    Config { message: str }
+    PermissionDenied { cmd: str }
+    IpcDecode { message: str }
+    InvalidPath { path: str }
+    Platform { message: str }
+}
+
+pub fn Error.describe(err: Error) -> str {
+    match err {
+        .Config { message } => "config error: ${message}"
+        .PermissionDenied { cmd } => "permission denied for IPC command `${cmd}`"
+        .IpcDecode { message } => "invalid IPC payload: ${message}"
+        .InvalidPath { path } => "unsafe asset path `${path}`"
+        .Platform { message } => "platform error: ${message}"
+    }
+}
+
+pub enum ContentSource {
+    Html(str)
+    Uri(str)
+}
+
+pub struct WindowConfig {
+    pub title: str = "Vasa App"
+    pub width: i32 = 1024
+    pub height: i32 = 720
+    pub min_width: Option<i32> = .None
+    pub min_height: Option<i32> = .None
+    pub resizable: bool = true
+    pub decorations: bool = true
+    pub fullscreen: bool = false
+    pub devtools: bool = false
+    pub user_agent: Option<str> = .None
+}
+
+/// Validates window geometry and invariants before opening a native WebView window.
+pub fn WindowConfig.validate(config: view WindowConfig) fails { Error } {
+    if config.title.trim().is_empty() {
+        fail .Config { message: "window title cannot be empty" }
+    }
+    if config.width <= 0 || config.height <= 0 {
+        fail .Config { message: "window width and height must be positive" }
+    }
+    if config.min_width is .Some(mw) {
+        if mw <= 0 || mw > config.width {
+            fail .Config { message: "min_width (${mw}) must be in 1..=${config.width}" }
+        }
+    }
+    if config.min_height is .Some(mh) {
+        if mh <= 0 || mh > config.height {
+            fail .Config { message: "min_height (${mh}) must be in 1..=${config.height}" }
+        }
+    }
+}

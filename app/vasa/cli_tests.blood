@@ -1,34 +1,16 @@
 namespace vasa.cli
 
-test "CLI validates, diffs, and generates Blood schema files end to end" {
+test "CLI scaffolds a new vasa project with valid package.blood and HTML" {
     provide { std.sys.MemFs, std.sys.SystemStdio } {
-        std.sys.write_text(
-            "v1.vasa",
-            "model User @table(\"users\") {\n    id: i64 @pk\n    email: str @unique\n}\n",
-        )?
-        std.sys.write_text(
-            "v2.vasa",
-            "model User @table(\"users\") {\n    id: i64 @pk\n    email: str @unique\n    bio: str?\n}\n",
-        )?
-
-        let v_rc = run_validate(ValidateArgs { schema: "v1.vasa" })
-        assert v_rc == 0u8
-
-        let d_rc = run_diff(DiffArgs { old_path: "v1.vasa", new_path: "v2.vasa", dialect: "sqlite" })
-        assert d_rc == 0u8
-
-        let g_rc = run_generate(GenerateArgs {
-            schema: "v2.vasa",
-            target_namespace: "demo.db",
-            dialect: "sqlite",
-            migration_version: 2,
-            migration_name: "add_bio",
-            output: .Some("out.blood"),
-        })
-        assert g_rc == 0u8
-        let emitted = std.sys.Fs.read_text("out.blood")?
-        assert emitted.contains("namespace demo.db")
-        assert emitted.contains("pub bio: Option<str>")
-        assert emitted.contains("pub const MIGRATION_V2: sql.Migration")
+        let rc = run_new(NewArgs { dir: "my-desktop-app", app_name: .None })
+        assert rc == 0u8
+        let pkg = std.sys.Fs.read_text("my-desktop-app/package.blood")?
+        let html = std.sys.Fs.read_text("my-desktop-app/ui/index.html")?
+        let main_src = std.sys.Fs.read_text("my-desktop-app/src/main.blood")?
+        assert pkg.contains("name: \"my_desktop_app\"")
+        assert pkg.contains("allow_ffi: true")
+        assert html.contains("window.vasa.invoke('greet'")
+        assert main_src.contains("WebViewHost.GtkWebKit")
+        assert main_src.contains("vasa.webkit.cabi.WebKitSys")
     }
 }

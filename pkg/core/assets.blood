@@ -1,0 +1,60 @@
+/// Safe virtual asset path normalization and MIME mapping.
+namespace vasa.core
+
+/// Normalizes a WebView request path and fails closed on path traversal or unsafe characters.
+pub fn sanitize_asset_path(raw: str) -> str fails { Error } {
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b == 0u8 || b == 92u8 {
+            fail .InvalidPath { path: raw.clone() }
+        }
+    }
+    let clean = raw.trim()
+    while clean.starts_with("/") {
+        clean = "${clean[1..clean.len()]}"
+    }
+    if clean.is_empty() {
+        return "index.html"
+    }
+    let q_idx = clean.find("?") catch {
+        std.NotFound => clean.len()
+    }
+    clean = "${clean[0..q_idx]}"
+    if clean.is_empty() {
+        return "index.html"
+    }
+    for seg in clean.split("/") {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            fail .InvalidPath { path: raw.clone() }
+        }
+        if seg.contains("%2e") || seg.contains("%2E") {
+            fail .InvalidPath { path: raw.clone() }
+        }
+    }
+    clean
+}
+
+/// Maps common static frontend file extensions to their HTTP MIME content types.
+pub fn mime_for_path(path: str) -> str {
+    if path.ends_with(".html") || path.ends_with(".htm") {
+        "text/html; charset=utf-8"
+    } else if path.ends_with(".js") || path.ends_with(".mjs") {
+        "text/javascript; charset=utf-8"
+    } else if path.ends_with(".css") {
+        "text/css; charset=utf-8"
+    } else if path.ends_with(".json") {
+        "application/json; charset=utf-8"
+    } else if path.ends_with(".svg") {
+        "image/svg+xml"
+    } else if path.ends_with(".png") {
+        "image/png"
+    } else if path.ends_with(".jpg") || path.ends_with(".jpeg") {
+        "image/jpeg"
+    } else if path.ends_with(".wasm") {
+        "application/wasm"
+    } else if path.ends_with(".txt") {
+        "text/plain; charset=utf-8"
+    } else {
+        "application/octet-stream"
+    }
+}

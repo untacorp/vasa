@@ -1,0 +1,48 @@
+/// Interactive Tauri-style WebView desktop example backed by `vasa.core` and `vasa.webkit`.
+namespace hello_vasa
+
+pub fn demo_html() -> str {
+    "<!doctype html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"utf-8\">\n  <title>Hello Vasa</title>\n  <style>\n    body { font-family: system-ui, sans-serif; margin: 2.5rem; background: #0f1117; color: #f4f4f6; }\n    .card { max-width: 520px; padding: 1.5rem; border-radius: 12px; background: #191d28; border: 1px solid #2a3142; }\n    button { padding: 0.65rem 1.2rem; border-radius: 8px; border: 0; background: #e11d48; color: #fff; font-weight: 600; cursor: pointer; }\n    pre { background: #0b0d12; padding: 0.85rem; border-radius: 8px; overflow-x: auto; }\n  </style>\n</head>\n<body>\n  <div class=\"card\">\n    <h1>vasa + WebKitGTK</h1>\n    <p>Blood backend calling native WebView via <code>window.vasa.invoke</code>.</p>\n    <button id=\"btn\">Greet Blood</button>\n    <pre id=\"out\">Click button to invoke command...</pre>\n  </div>\n  <script>\n    document.getElementById('btn').addEventListener('click', async function() {\n      try {\n        const msg = await window.vasa.invoke('greet', 'Desktop UI');\n        document.getElementById('out').textContent = msg;\n      } catch (e) {\n        document.getElementById('out').textContent = 'Error: ' + e.message;\n      }\n    });\n  </script>\n</body>\n</html>\n"
+}
+
+pub fn handle_command(cmd: str, payload: str) -> Result<str, str> {
+    if cmd == "greet" {
+        .Ok("Hello from Blood 0.0.25 -> ${payload}!")
+    } else if cmd == "ping" {
+        .Ok("pong")
+    } else {
+        .Err("unknown command `${cmd}`")
+    }
+}
+
+pub fn run_with_host(config: vasa.core.WindowConfig) -> u8 needs { vasa.webkit.WebViewHost, std.sys.Stdio } {
+    let policy = vasa.core.CapabilityPolicy {
+        allow_all: false,
+        allowed_cmds: ["greet", "ping"],
+    }
+    vasa.webkit.run_app(config, .Html(demo_html()), policy, handle_command) catch {
+        err => {
+            std.sys.Stdio.eprintln("hello_vasa: ${vasa.core.Error.describe(err)}")
+            return 1u8
+        }
+    }
+    0u8
+}
+
+pub fn main() -> u8 {
+    let config = vasa.core.WindowConfig {
+        title: "Hello Vasa",
+        width: 820,
+        height: 540,
+        devtools: true,
+    }
+    provide {
+        vasa.webkit.cabi.BridgeSys,
+        vasa.webkit.cabi.WebKitSys,
+        vasa.webkit.WebViewHost.GtkWebKit,
+        std.mem.Arena,
+        std.sys.SystemStdio,
+    } {
+        run_with_host(config)
+    }
+}

@@ -1,13 +1,11 @@
-/// `vasa`: CLI entrypoint for Blood schema validation, migration diffing, and codegen.
+/// `vasa`: CLI for scaffolding and checking Tauri-style Blood WebView apps.
 Package {
     name: "vasa"
     version: "0.1.0"
     src: "."
     entry: "vasa.cli.main"
-    caps: [.Env, .Fs, .Stdio]
+    caps: [.Env, .Fs, .Process, .Stdio]
     deps: [
-        Dep { name: "vasa.schema" }
-        Dep { name: "vasa.diff" }
-        Dep { name: "vasa.codegen" }
+        Dep { name: "vasa.core" }
     ]
 }

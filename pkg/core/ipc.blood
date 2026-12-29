@@ -1,0 +1,92 @@
+/// Capability-gated JSON IPC protocol and JS runtime bootstrap for `vasa` WebViews.
+namespace vasa.core
+
+@derive(std.Json, Eq, Show)
+pub struct InvokeRequest {
+    pub id: u64
+    pub cmd: str
+    pub payload: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct InvokeResponse {
+    pub id: u64
+    pub ok: bool
+    pub data: str
+    pub error: Option<str> = .None
+}
+
+pub struct CapabilityPolicy {
+    pub allow_all: bool = false
+    pub allowed_cmds: Vec<str> = []
+}
+
+priv fn glob_match(pattern: str, text: str) -> bool {
+    let star_idx = pattern.find("*") catch {
+        std.NotFound => return pattern == text
+    }
+    let prefix = "${pattern[0..star_idx]}"
+    let suffix = "${pattern[(star_idx + 1)..pattern.len()]}"
+    if text.len() < prefix.len() + suffix.len() {
+        return false
+    }
+    text.starts_with(prefix) && text.ends_with(suffix)
+}
+
+pub fn CapabilityPolicy.allows(policy: view CapabilityPolicy, cmd: str) -> bool {
+    if policy.allow_all {
+        return true
+    }
+    for pat in policy.allowed_cmds {
+        if glob_match(pat, cmd) {
+            return true
+        }
+    }
+    false
+}
+
+/// Evaluates one raw JSON IPC request under `policy`, invokes `handler`, and returns JS resolution code.
+pub fn dispatch_ipc_json(
+    raw_json: str,
+    policy: view CapabilityPolicy,
+    handler: (str, str) -> Result<str, str> from { handler },
+) -> str {
+    let req = std.json.decode<InvokeRequest>(raw_json) catch {
+        std.json.Bad { .. } => return ""
+    }
+    let resp = if !policy.allows(req.cmd) {
+        InvokeResponse {
+            id: req.id,
+            ok: false,
+            data: "",
+            error: .Some("capability denied for command `${req.cmd}`"),
+        }
+    } else {
+        match handler(req.cmd, req.payload) {
+            .Ok(result_str) => InvokeResponse {
+                id: req.id,
+                ok: true,
+                data: result_str,
+                error: .None,
+            }
+            .Err(err_msg) => InvokeResponse {
+                id: req.id,
+                ok: false,
+                data: "",
+                error: .Some(err_msg),
+            }
+        }
+    }
+    render_resolve_script(resp)
+}
+
+/// Formats a safe JavaScript snippet delivering `resp` into `window.__vasa._resolve(...)`.
+pub fn render_resolve_script(resp: InvokeResponse) -> str {
+    let encoded = std.json.encode<InvokeResponse>(resp)
+    "window.__vasa && window.__vasa._resolve(${encoded});"
+}
+
+/// Browser-side JavaScript shim injected at document-start into every `vasa` WebView.
+pub fn init_script() -> str {
+    "(function(){\n  if (window.__vasa) return;\n  var nextId = 1;\n  var pending = Object.create(null);\n  var listeners = Object.create(null);\n  function postRaw(msg) {\n    if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.__vasa) {\n      window.webkit.messageHandlers.__vasa.postMessage(JSON.stringify(msg));\n      return true;\n    }\n    return false;\n  }\n  window.__vasa = {\n    _resolve: function(resp) {\n      if (!resp || typeof resp.id !== 'number') return;\n      var p = pending[resp.id];\n      if (!p) return;\n      delete pending[resp.id];\n      if (resp.ok) p.resolve(resp.data);\n      else p.reject(new Error(resp.error || 'ipc failed'));\n    },\n    _emit: function(name, detail) {\n      var list = listeners[name];\n      if (!list) return;\n      for (var i = 0; i < list.length; i++) list[i](detail);\n    }\n  };\n  window.vasa = {\n    invoke: function(cmd, payload) {\n      var id = nextId++;\n      var text = typeof payload === 'string' ? payload : JSON.stringify(payload === undefined ? '' : payload);\n      return new Promise(function(resolve, reject) {\n        pending[id] = { resolve: resolve, reject: reject };\n        if (!postRaw({ id: id, cmd: String(cmd), payload: text })) {\n          delete pending[id];\n          reject(new Error('vasa IPC host bridge unavailable'));\n        }\n      });\n    },\n    on: function(name, cb) {\n      if (!listeners[name]) listeners[name] = [];\n      listeners[name].push(cb);\n    }\n  };\n})();"
+}

@@ -1,0 +1,24 @@
+/// `vasa.webkit`: GTK 3 + WebKit2GTK 4.1 platform backend for `vasa`.
+Package {
+    name: "vasa.webkit"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "vasa.core" }
+    ]
+    ffi: Ffi {
+        symbols: ["gtk_*", "webkit_*", "g_*", "vasa_*"]
+        linux: Link {
+            c_sources: ["bridge.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra"]
+            libs: [
+                "webkit2gtk-4.1",
+                "gtk-3",
+                "gobject-2.0",
+                "glib-2.0",
+                "javascriptcoregtk-4.1",
+            ]
+        }
+    }
+}
