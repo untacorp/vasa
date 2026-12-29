@@ -357,3 +357,135 @@ test "navigation policy helpers and event emission renderers validate URIs and e
     assert boot.contains("'use strict'") && boot.contains("nativePost") && boot.contains("jsonStringify")
     assert boot.contains("once: function") && boot.contains("unlisten()")
 }
+
+test "WindowId and WindowEvent support equality and ControlFlow variants" {
+    let w1 = WindowId { raw: 1u64 }
+    let w2 = WindowId { raw: 2u64 }
+    assert w1 == WindowId { raw: 1u64 } && w1 != w2
+
+    let r = WindowEvent.Resized { width: 1280, height: 720 }
+    assert r == WindowEvent.Resized { width: 1280, height: 720 }
+    assert WindowEvent.Focused(true) != WindowEvent.Focused(false)
+    assert WindowEvent.CloseRequested != WindowEvent.Destroyed
+    assert ControlFlow.Continue != ControlFlow.Exit
+
+    let hidden_cfg = WindowConfig { title: "Splash", width: 400, height: 300, visible: false }
+    hidden_cfg.validate()?
+}
+
+pub service TestClock {
+    fn now() -> i64
+}
+
+pub layer TestClock.Fixed: TestClock {
+    fn now() -> i64 { 0i64 }
+}
+
+@derive(Api)
+pub service TestNotesApi {
+    fn ping() -> str
+    fn echo(msg: str) -> str
+    fn touch(move tag: str)
+    fn add(args: AddArgs) -> AddReply
+    fn bump(delta: AddArgs) -> AddReply fails { Error }
+    fn read_bad(args: AddArgs) -> AddReply fails { std.json.Bad }
+    fn read_now() -> str
+}
+
+pub layer TestNotesApi.Mock(counter: std.sync.Shared<std.sync.Mutex<i64>>): TestNotesApi needs { TestClock } {
+    fn ping() -> str { "pong" }
+
+    fn echo(msg: str) -> str { "echo:${msg}" }
+
+    fn touch(move tag: str) {
+        counter.with_mutex { mut c => c += tag.len().to_i64() }
+    }
+
+    fn add(args: AddArgs) -> AddReply {
+        let bonus = counter.with_mutex { c => c }
+        AddReply { sum: args.a + args.b + bonus }
+    }
+
+    fn bump(args: AddArgs) -> AddReply fails { Error } {
+        if args.b == 0 {
+            fail .Config { message: "zero divisor" }
+        }
+        let next = counter.with_mutex { mut c =>
+            c += args.a
+            c
+        }
+        AddReply { sum: next / args.b }
+    }
+
+    fn read_bad(args: AddArgs) -> AddReply fails { std.json.Bad } {
+        if args.a < 0 {
+            let _ = std.json.decode<AddReply>("{bad")?
+        }
+        AddReply { sum: args.a + args.b }
+    }
+
+    fn read_now() -> str {
+        let t = TestClock.now()
+        "clock:${t}"
+    }
+}
+
+test "@derive(Api) generates service dispatch, policy, and composable ApiRouter layer with stateful/effectful ops" {
+    let cmds = TestNotesApi.commands()
+    assert cmds.len() == 7u64
+    assert cmds[0] == "ping" && cmds[6] == "read_now"
+
+    let policy = TestNotesApi.policy()
+    assert !policy.allow_all
+    assert policy.allows("ping") && policy.allows("bump") && !policy.allows("shell")
+    assert policy.allows_origin("vasa://localhost/index.html")
+    assert !policy.allows_origin("https://evil.example/")
+
+    let custom_policy = policy.with_origins(move ["https://app.local"])
+    assert custom_policy.allows_origin("https://app.local")
+    assert !custom_policy.allows_origin("vasa://localhost/")
+
+    let state = std.sync.Shared.new_mutex(0i64)
+    defer std.sync.Shared.release_mutex(move state)
+
+    let h1 = state.share()
+    defer std.sync.Shared.release_mutex(move h1)
+
+    provide {
+        TestClock.Fixed,
+        TestNotesApi.Mock(h1),
+        TestNotesApi.ApiRouter,
+    } {
+        assert ApiRouter.commands().len() == 7u64
+        let api_pol = ApiRouter.policy()
+        assert ApiRouter.dispatch("ping", "") == .Ok("pong")
+        assert ApiRouter.dispatch("echo", "vasa") == .Ok("echo:vasa")
+        assert ApiRouter.dispatch("touch", "abc") == .Ok("")
+        assert ApiRouter.dispatch("read_now", "") == .Ok("clock:0")
+        assert ApiRouter.dispatch("missing", "") == .Err("unknown command `missing`")
+
+        let bump_js = dispatch_ipc_with_origin(
+            "{\"id\":21,\"cmd\":\"bump\",\"payload\":\"{\\\"a\\\":10,\\\"b\\\":2}\"}",
+            "vasa://localhost/",
+            api_pol,
+        ) { cmd, payload => ApiRouter.dispatch(cmd, payload) }
+        // counter started 0 + 3 ("abc") + 10 = 13; 13 / 2 = 6
+        assert bump_js.contains("\"ok\":true") && bump_js.contains("\"sum\\\":6")
+
+        let fail_js = dispatch_ipc_with_origin(
+            "{\"id\":22,\"cmd\":\"bump\",\"payload\":\"{\\\"a\\\":1,\\\"b\\\":0}\"}",
+            "vasa://localhost/",
+            api_pol,
+        ) { cmd, payload => ApiRouter.dispatch(cmd, payload) }
+        assert fail_js.contains("\"ok\":false") && fail_js.contains("config error: zero divisor")
+
+        let bad_arg = ApiRouter.dispatch("add", "{not_json}")
+        assert bad_arg is .Err(_)
+
+        let bad_op = ApiRouter.dispatch("read_bad", "{\"a\":-1,\"b\":2}")
+        assert bad_op is .Err(_)
+
+        let direct = TestNotesApi.dispatch("add", "{\"a\":2,\"b\":5}")
+        assert direct == .Ok("{\"sum\":20}")
+    }
+}

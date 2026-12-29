@@ -9,8 +9,8 @@ function requireBridge() {
 
 /** Greets the desktop frontend using typed JSON deserialization and serialization. */
 export async function greet(args) {
-  const raw = await requireBridge().invoke("greet", JSON.stringify(args === undefined ? null : args));
-  return JSON.parse(raw);
+  const _vasaRaw = await requireBridge().invoke("greet", JSON.stringify(args === undefined ? null : args));
+  return JSON.parse(_vasaRaw);
 }
 
 /** Health-check IPC command returning `"pong"`. */

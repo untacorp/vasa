@@ -61,6 +61,57 @@ pub extern service BridgeSys {
         msg_id: std.ffi.CULong,
         policy_id: std.ffi.CULong,
     ) = "vasa_mbox_set_signals"
+    fn vasa_mbox_set_window_signals(
+        mbox: Option<std.ffi.MutPtr<()>>,
+        delete_id: std.ffi.CULong,
+        size_alloc_id: std.ffi.CULong,
+        focus_in_id: std.ffi.CULong,
+        focus_out_id: std.ffi.CULong,
+    ) = "vasa_mbox_set_window_signals"
+    fn vasa_mbox_set_intercept_close(
+        mbox: Option<std.ffi.MutPtr<()>>,
+        enabled: i32,
+    ) = "vasa_mbox_set_intercept_close"
+    fn vasa_handle_register(mbox: Option<std.ffi.MutPtr<()>>) -> u64 = "vasa_handle_register"
+    fn vasa_handle_mbox(handle_id: u64) -> Option<std.ffi.MutPtr<()>> = "vasa_handle_mbox"
+    fn vasa_handle_closed(handle_id: u64) -> i32 = "vasa_handle_closed"
+    fn vasa_handle_close(handle_id: u64) = "vasa_handle_close"
+    fn vasa_mbox_set_title(
+        mbox: Option<std.ffi.MutPtr<()>>,
+        title: Option<std.ffi.CStr>,
+    ) = "vasa_mbox_set_title"
+    fn vasa_mbox_set_size(
+        mbox: Option<std.ffi.MutPtr<()>>,
+        width: i32,
+        height: i32,
+    ) = "vasa_mbox_set_size"
+    fn vasa_mbox_set_min_size(
+        mbox: Option<std.ffi.MutPtr<()>>,
+        min_width: i32,
+        min_height: i32,
+    ) = "vasa_mbox_set_min_size"
+    fn vasa_mbox_set_resizable(
+        mbox: Option<std.ffi.MutPtr<()>>,
+        resizable: i32,
+    ) = "vasa_mbox_set_resizable"
+    fn vasa_mbox_set_decorations(
+        mbox: Option<std.ffi.MutPtr<()>>,
+        decorations: i32,
+    ) = "vasa_mbox_set_decorations"
+    fn vasa_mbox_set_fullscreen(
+        mbox: Option<std.ffi.MutPtr<()>>,
+        fullscreen: i32,
+    ) = "vasa_mbox_set_fullscreen"
+    fn vasa_mbox_set_visible(
+        mbox: Option<std.ffi.MutPtr<()>>,
+        visible: i32,
+    ) = "vasa_mbox_set_visible"
+    fn vasa_mbox_focus(mbox: Option<std.ffi.MutPtr<()>>) = "vasa_mbox_focus"
+    fn vasa_mbox_get_size(
+        mbox: Option<std.ffi.Ptr<()>>,
+        @ptr mut out_w: [i32],
+        @ptr mut out_h: [i32],
+    ) -> i32 = "vasa_mbox_get_size"
     fn vasa_mbox_set_init_script(
         mbox: Option<std.ffi.MutPtr<()>>,
         script: Option<std.ffi.CStr>,
@@ -142,7 +193,39 @@ pub extern service BridgeSys {
     fn vasa_mbox_request_close_async(mbox: Option<std.ffi.MutPtr<()>>) = "vasa_mbox_request_close_async"
     fn vasa_mbox_pump_async(mbox: Option<std.ffi.MutPtr<()>>) -> i32 = "vasa_mbox_pump_async"
 
+    fn vasa_loop_new() -> Option<std.ffi.MutPtr<()>> = "vasa_loop_new"
+    fn vasa_loop_free(loop_ptr: Option<std.ffi.MutPtr<()>>) = "vasa_loop_free"
+    fn vasa_loop_attach(
+        loop_ptr: Option<std.ffi.MutPtr<()>>,
+        mbox: Option<std.ffi.MutPtr<()>>,
+    ) -> u64 = "vasa_loop_attach"
+    fn vasa_loop_window_mbox(
+        loop_ptr: Option<std.ffi.MutPtr<()>>,
+        window_id: u64,
+    ) -> Option<std.ffi.MutPtr<()>> = "vasa_loop_window_mbox"
+    fn vasa_loop_close_window(
+        loop_ptr: Option<std.ffi.MutPtr<()>>,
+        window_id: u64,
+    ) -> i32 = "vasa_loop_close_window"
+    fn vasa_loop_discard_window(
+        loop_ptr: Option<std.ffi.MutPtr<()>>,
+        window_id: u64,
+    ) -> i32 = "vasa_loop_discard_window"
+    fn vasa_loop_window_count(loop_ptr: Option<std.ffi.Ptr<()>>) -> u64 = "vasa_loop_window_count"
+    fn vasa_loop_pump_async(loop_ptr: Option<std.ffi.MutPtr<()>>) -> i32 = "vasa_loop_pump_async"
+    fn vasa_loop_poll_evt(
+        loop_ptr: Option<std.ffi.MutPtr<()>>,
+        @ptr mut out_window_id: [u64],
+        @ptr mut out_kind: [i32],
+        @ptr mut out_arg0: [i32],
+        @ptr mut out_arg1: [i32],
+    ) -> i32 = "vasa_loop_poll_evt"
+
     fn vasa_window_destroy_cb() -> Option<std.ffi.CFn<fn()>> = "vasa_window_destroy_cb"
+    fn vasa_delete_event_cb() -> Option<std.ffi.CFn<fn()>> = "vasa_delete_event_cb"
+    fn vasa_size_allocate_cb() -> Option<std.ffi.CFn<fn()>> = "vasa_size_allocate_cb"
+    fn vasa_focus_in_cb() -> Option<std.ffi.CFn<fn()>> = "vasa_focus_in_cb"
+    fn vasa_focus_out_cb() -> Option<std.ffi.CFn<fn()>> = "vasa_focus_out_cb"
     fn vasa_script_message_cb() -> Option<std.ffi.CFn<fn()>> = "vasa_script_message_cb"
     fn vasa_uri_scheme_cb() -> Option<std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, Option<std.ffi.MutPtr<()>>)>> = "vasa_uri_scheme_cb"
     fn vasa_load_changed_cb() -> Option<std.ffi.CFn<fn()>> = "vasa_load_changed_cb"

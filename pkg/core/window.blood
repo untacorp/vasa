@@ -93,6 +93,26 @@ pub fn strict_app_only_navigation(req: view NavigationRequest) -> NavigationDeci
     }
 }
 
+@repr(transparent)
+@derive(Copy, Eq, Hash, Show)
+pub struct WindowId {
+    pub raw: u64
+}
+
+@derive(Copy, Eq, Show)
+pub enum WindowEvent {
+    Resized { width: i32, height: i32 }
+    Focused(bool)
+    CloseRequested
+    Destroyed
+}
+
+@derive(Copy, Eq, Show)
+pub enum ControlFlow {
+    Continue
+    Exit
+}
+
 pub struct WindowConfig {
     pub title: str = "Vasa App"
     pub width: i32 = 1024
@@ -103,6 +123,7 @@ pub struct WindowConfig {
     pub decorations: bool = true
     pub fullscreen: bool = false
     pub devtools: bool = false
+    pub visible: bool = true
     pub user_agent: Option<str> = .None
 }
 

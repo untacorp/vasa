@@ -42,13 +42,7 @@ pub fn CommandRouter.policy(router: view CommandRouter) -> CapabilityPolicy {
 
 /// Derives a `CapabilityPolicy` allowing registered commands and explicit `allowed_origins`.
 pub fn CommandRouter.policy_with_origins(router: view CommandRouter, move allowed_origins: Vec<str>) -> CapabilityPolicy {
-    let base = router.policy()
-    CapabilityPolicy {
-        allow_all: base.allow_all,
-        allowed_cmds: base.allowed_cmds,
-        allow_all_origins: false,
-        allowed_origins,
-    }
+    router.policy().with_origins(move allowed_origins)
 }
 
 /// Dispatches `cmd` and `payload` through registered routes.
@@ -60,6 +54,25 @@ pub fn CommandRouter.dispatch(router: view CommandRouter, cmd: str, payload: str
         }
     }
     .Err("unknown command `${cmd}`")
+}
+
+@derive(Copy)
+priv struct IpcCodecUses {
+    res_def: std.meta.Def
+    decode_def: std.meta.Def
+    encode_def: std.meta.Def
+    fmt_def: std.meta.Def
+    err_desc_def: std.meta.Def
+}
+
+priv fn load_ipc_codec_uses(s: std.meta.Schema) -> IpcCodecUses fails { std.meta.Refused } {
+    IpcCodecUses {
+        res_def: std.meta.declared_use(s, "std.Result")?,
+        decode_def: std.meta.declared_use(s, "std.json.decode")?,
+        encode_def: std.meta.declared_use(s, "std.json.encode")?,
+        fmt_def: std.meta.declared_use(s, "std.json.Bad.format")?,
+        err_desc_def: std.meta.declared_use(s, "vasa.core.Error.describe")?,
+    }
 }
 
 priv fn make_result_expr(
@@ -108,95 +121,109 @@ priv fn encode_return_expr(
     }
 }
 
-/// Compiler `@deriver` producing `Command_for_<fn>(payload: str) -> Result<str, str>` IPC wrappers.
-pub fn derive_command(s: std.meta.Schema) -> std.meta.DerivePlan {
-    let info = s.defs[0]
-    let sig = match info.shape {
-        .Fn { sig, .. } => sig
-        _ => {
-            return .Refuse {
-                field: "",
-                reason: "@derive(vasa.core.Command) can only annotate functions",
-            }
+priv fn validate_ipc_type(
+    s: std.meta.Schema,
+    ty: std.meta.Ty,
+    field_name: str,
+    allow_unit: bool,
+) fails { std.meta.Refused } {
+    if std.meta.has_type_param(s, ty) {
+        fail std.meta.Refused {
+            field: field_name.clone(),
+            reason: "generic type parameters are not supported on IPC commands",
         }
     }
+    match std.meta.ty_node(s, ty) {
+        .Unit => {
+            if !allow_unit {
+                fail std.meta.Refused {
+                    field: field_name.clone(),
+                    reason: "unit IPC parameters are not supported; declare a zero-argument command instead",
+                }
+            }
+        }
+        .View { .. } | .Mut { .. } => {
+            fail std.meta.Refused {
+                field: field_name.clone(),
+                reason: "borrowed `view` / `mut` reference types cannot cross JSON IPC boundaries; use owned `str` or `@derive(std.Json)` structs (`view p: str` borrows the parameter cleanly)",
+            }
+        }
+        .Slice { .. } | .Buf { .. } | .Fn { .. } | .Closure { .. } | .ClosureFrom { .. } | .Param { .. } | .SelfType => {
+            fail std.meta.Refused {
+                field: field_name.clone(),
+                reason: "unsupported type in IPC command signature; use `()`, `str`, primitives, collections (`Vec`/`Map`/`Option`), or `@derive(std.Json)` types",
+            }
+        }
+        _ => ()
+    }
+}
+
+priv fn build_ipc_call_expr(
+    mut b: std.meta.Builder,
+    s: std.meta.Schema,
+    u: IpcCodecUses,
+    sig: std.meta.FnSig,
+    payload_expr: std.meta.Expr,
+    payload_is_read: bool,
+    target_def: std.meta.Def,
+    is_member: bool,
+    str_ty: std.meta.Ty,
+    arm_tag: str,
+    needs_err_msg: str,
+) -> std.meta.Expr fails { std.meta.Refused } {
     if sig.params.len() > 1 {
-        return .Refuse {
+        fail std.meta.Refused {
             field: sig.params[1].name.clone(),
             reason: "IPC commands accept 0 or 1 parameter (group multiple fields into a @derive(std.Json) struct)",
         }
     }
     if sig.r#needs.len() > 0 {
-        return .Refuse {
+        fail std.meta.Refused {
             field: sig.name.clone(),
-            reason: "IPC commands cannot declare `needs`; provide services before calling CommandRouter.dispatch",
+            reason: needs_err_msg.clone(),
         }
     }
+    validate_ipc_type(s, sig.return_type, sig.name, true)?
 
-    let b = std.meta.builder(s)
-    let res_def = std.meta.declared_use(s, "std.Result") catch {
-        r => return .Refuse { field: r.field, reason: r.reason }
-    }
-    let decode_def = std.meta.declared_use(s, "std.json.decode") catch {
-        r => return .Refuse { field: r.field, reason: r.reason }
-    }
-    let encode_def = std.meta.declared_use(s, "std.json.encode") catch {
-        r => return .Refuse { field: r.field, reason: r.reason }
-    }
-    let fmt_def = std.meta.declared_use(s, "std.json.Bad.format") catch {
-        r => return .Refuse { field: r.field, reason: r.reason }
-    }
-    let err_desc_def = std.meta.declared_use(s, "vasa.core.Error.describe") catch {
-        r => return .Refuse { field: r.field, reason: r.reason }
-    }
-
-    let str_ty = std.meta.push_ty(mut b, .Str)
-    let result_ty = std.meta.push_ty(mut b, .Named { def: res_def, args: [str_ty, str_ty] })
-    let out_params: Vec<std.meta.ParamSig> = [
-        std.meta.ParamSig {
-            name: "payload",
-            ty: str_ty,
-            convention: .Move,
-            attrs: [],
-            refined: .None,
-        },
-    ]
-
-    let payload_ref = std.meta.param(mut b, 0u32)
     let call_args: Vec<std.meta.CallArg> = []
-
     if sig.params.len() == 1 {
         let p = sig.params[0]
         if std.meta.is_inout(p.convention) {
-            return .Refuse {
+            fail std.meta.Refused {
                 field: p.name.clone(),
                 reason: "IPC command parameters cannot be mut",
             }
         }
+        validate_ipc_type(s, p.ty, p.name, false)?
         let arg_val = if std.meta.is_str(s, p.ty) {
-            payload_ref
+            if !std.meta.is_read(p.convention) && payload_is_read {
+                std.meta.copy_expr(mut b, payload_expr)
+            } else {
+                payload_expr
+            }
         } else {
             // Isolate JSON argument decoding in its own `try` so target command `fails` never masquerade as decode errors.
             let raw_decode = std.meta.push_expr(
                 mut b,
                 .Call {
-                    callee: decode_def,
+                    callee: u.decode_def,
                     type_args: [p.ty],
                     has_member: false,
                     member: "",
-                    args: [std.meta.read_arg(payload_ref)],
+                    args: [std.meta.read_arg(payload_expr)],
                 },
             )
             let prop_decode = std.meta.push_expr(mut b, .Propagate { value: raw_decode })
-            let bad_bind = std.meta.push_pat(mut b, .Bind { name: "bad" })
+            let bad_name = "bad_${arm_tag}"
+            let bad_bind = std.meta.push_pat(mut b, .Bind { name: bad_name.clone() })
             let formatted = std.meta.fn_call(
                 mut b,
-                fmt_def,
-                [std.meta.read_arg(std.meta.local(mut b, "bad"))],
+                u.fmt_def,
+                [std.meta.read_arg(std.meta.local(mut b, bad_name))],
             )
             let ret_decode_err = std.meta.push_expr(
                 mut b,
-                .Return { value: make_result_expr(mut b, res_def, str_ty, false, formatted) },
+                .Return { value: make_result_expr(mut b, u.res_def, str_ty, false, formatted) },
             )
             std.meta.push_expr(
                 mut b,
@@ -215,47 +242,109 @@ pub fn derive_command(s: std.meta.Schema) -> std.meta.DerivePlan {
         call_args.push(std.meta.CallArg { convention: conv, value: arg_val })
     }
 
-    let target_call = std.meta.fn_call(mut b, s.target, call_args)
-    let body = if sig.r#fails.len() == 0 {
-        let out_str = encode_return_expr(mut b, s, encode_def, sig.return_type, target_call)
-        make_result_expr(mut b, res_def, str_ty, true, out_str)
-    } else {
-        let checked_call = std.meta.push_expr(mut b, .Propagate { value: target_call })
-        let out_str = encode_return_expr(mut b, s, encode_def, sig.return_type, checked_call)
-        let ok_expr = make_result_expr(mut b, res_def, str_ty, true, out_str)
-
-        let only_vasa_err = sig.r#fails.len() == 1
-            && std.meta.def_info(s, sig.r#fails[0]).path == "vasa.core.Error"
-        let only_json_bad = sig.r#fails.len() == 1
-            && std.meta.def_info(s, sig.r#fails[0]).path == "std.json.Bad"
-        let err_arm = if only_vasa_err {
-            let err_bind = std.meta.push_pat(mut b, .Bind { name: "cmd_err" })
-            let desc_call = std.meta.fn_call(
-                mut b,
-                err_desc_def,
-                [std.meta.read_arg(std.meta.local(mut b, "cmd_err"))],
-            )
-            std.meta.arm(mut b, err_bind, make_result_expr(mut b, res_def, str_ty, false, desc_call))
-        } else if only_json_bad {
-            let bad_bind = std.meta.push_pat(mut b, .Bind { name: "cmd_bad" })
-            let bad_call = std.meta.fn_call(
-                mut b,
-                fmt_def,
-                [std.meta.read_arg(std.meta.local(mut b, "cmd_bad"))],
-            )
-            std.meta.arm(mut b, bad_bind, make_result_expr(mut b, res_def, str_ty, false, bad_call))
-        } else {
-            let wild = std.meta.wild_pat(mut b)
-            let cmd_msg = std.meta.str_lit(mut b, "command `${sig.name}` failed")
-            std.meta.arm(mut b, wild, make_result_expr(mut b, res_def, str_ty, false, cmd_msg))
-        }
-        std.meta.push_expr(
-            mut b,
-            .Try { body: ok_expr, arms: [err_arm], pass_on: false },
-        )
+    let member_name = if is_member { sig.name.clone() } else { "" }
+    let target_call = std.meta.push_expr(
+        mut b,
+        .Call {
+            callee: target_def,
+            type_args: [],
+            has_member: is_member,
+            member: member_name,
+            args: call_args,
+        },
+    )
+    if sig.r#fails.len() == 0 {
+        let out_str = encode_return_expr(mut b, s, u.encode_def, sig.return_type, target_call)
+        return make_result_expr(mut b, u.res_def, str_ty, true, out_str)
     }
 
-    std.meta.define(b, out_params, result_ty, body)
+    let checked_call = std.meta.push_expr(mut b, .Propagate { value: target_call })
+    let out_str = encode_return_expr(mut b, s, u.encode_def, sig.return_type, checked_call)
+    let ok_expr = make_result_expr(mut b, u.res_def, str_ty, true, out_str)
+
+    let only_vasa_err = sig.r#fails.len() == 1
+        && std.meta.def_info(s, sig.r#fails[0]).path == "vasa.core.Error"
+    let only_json_bad = sig.r#fails.len() == 1
+        && std.meta.def_info(s, sig.r#fails[0]).path == "std.json.Bad"
+    let err_arm = if only_vasa_err {
+        let err_name = "cmd_err_${arm_tag}"
+        let err_bind = std.meta.push_pat(mut b, .Bind { name: err_name.clone() })
+        let desc_call = std.meta.fn_call(
+            mut b,
+            u.err_desc_def,
+            [std.meta.read_arg(std.meta.local(mut b, err_name))],
+        )
+        std.meta.arm(mut b, err_bind, make_result_expr(mut b, u.res_def, str_ty, false, desc_call))
+    } else if only_json_bad {
+        let bad_name = "cmd_bad_${arm_tag}"
+        let bad_bind = std.meta.push_pat(mut b, .Bind { name: bad_name.clone() })
+        let bad_call = std.meta.fn_call(
+            mut b,
+            u.fmt_def,
+            [std.meta.read_arg(std.meta.local(mut b, bad_name))],
+        )
+        std.meta.arm(mut b, bad_bind, make_result_expr(mut b, u.res_def, str_ty, false, bad_call))
+    } else {
+        let wild = std.meta.wild_pat(mut b)
+        let cmd_msg = std.meta.str_lit(mut b, "command `${sig.name}` failed")
+        std.meta.arm(mut b, wild, make_result_expr(mut b, u.res_def, str_ty, false, cmd_msg))
+    }
+    std.meta.push_expr(
+        mut b,
+        .Try { body: ok_expr, arms: [err_arm], pass_on: false },
+    )
+}
+
+/// Compiler `@deriver` producing `Command_for_<fn>(payload: str) -> Result<str, str>` IPC wrappers.
+pub fn derive_command(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        let info = s.defs[0]
+        if info.type_args.len() > 0 || (!info.generic_path.is_empty() && info.generic_path != info.path) {
+            fail std.meta.Refused {
+                field: "",
+                reason: "@derive(vasa.core.Command) does not support generic functions",
+            }
+        }
+        let sig = match info.shape {
+            .Fn { sig, .. } => sig
+            _ => {
+                fail std.meta.Refused {
+                    field: "",
+                    reason: "@derive(vasa.core.Command) can only annotate functions",
+                }
+            }
+        }
+        let b = std.meta.builder(s)
+        let u = load_ipc_codec_uses(s)?
+        let str_ty = std.meta.push_ty(mut b, .Str)
+        let result_ty = std.meta.push_ty(mut b, .Named { def: u.res_def, args: [str_ty, str_ty] })
+        let out_params: Vec<std.meta.ParamSig> = [
+            std.meta.ParamSig {
+                name: "payload",
+                ty: str_ty,
+                convention: .Move,
+                attrs: [],
+                refined: .None,
+            },
+        ]
+        let payload_ref = std.meta.param(mut b, 0u32)
+        let body = build_ipc_call_expr(
+            mut b,
+            s,
+            u,
+            sig,
+            payload_ref,
+            false,
+            s.target,
+            false,
+            str_ty,
+            "cmd",
+            "IPC commands cannot declare `needs`; use `@derive(vasa.core.Api)` on a `service` or provide services before calling CommandRouter.dispatch",
+        )?
+        std.meta.define(b, out_params, result_ty, body)
+    } catch {
+        std.meta.Refused { field, reason } => .Refuse { field, reason }
+    }
 }
 
 @deriver(

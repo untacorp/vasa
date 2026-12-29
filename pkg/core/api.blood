@@ -1,0 +1,237 @@
+/// Service-level `@derive(vasa.core.Api)` codegen emitting typed JSON IPC dispatchers,
+/// default fail-closed `CapabilityPolicy` builders, and composable `ApiRouter` layers.
+namespace vasa.core
+
+/// Service interface implemented by generated `<Service>.ApiRouter` adapter layers from `@derive(vasa.core.Api)`.
+pub service ApiRouter {
+    fn commands() -> Vec<str>
+    fn policy() -> CapabilityPolicy
+    fn dispatch(cmd: str, payload: str) -> Result<str, str>
+}
+
+/// Compiler `@deriver` for `service` declarations producing:
+/// - `<Service>.commands() -> Vec<str>`
+/// - `<Service>.policy() -> vasa.core.CapabilityPolicy`
+/// - `<Service>.dispatch(cmd: str, payload: str) -> Result<str, str> needs { <Service> }`
+/// - `layer <Service>.ApiRouter: vasa.core.ApiRouter needs { <Service> }`
+pub fn derive_api(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        let info = s.defs[0]
+        let (ops, mounts) = match info.shape {
+            .Service { ops, mounts, .. } => (ops.clone(), mounts.clone())
+            _ => {
+                fail std.meta.Refused {
+                    field: "",
+                    reason: "@derive(vasa.core.Api) can only annotate a `service`",
+                }
+            }
+        }
+        if info.type_args.len() > 0 {
+            fail std.meta.Refused {
+                field: "",
+                reason: "@derive(vasa.core.Api) does not support generic services",
+            }
+        }
+        if mounts.len() > 0 {
+            fail std.meta.Refused {
+                field: mounts[0].name.clone(),
+                reason: "@derive(vasa.core.Api) does not support mounted sub-services",
+            }
+        }
+        if ops.len() == 0 {
+            fail std.meta.Refused {
+                field: "",
+                reason: "@derive(vasa.core.Api) service must declare at least one operation",
+            }
+        }
+
+        let b = std.meta.builder(s)
+        let u = load_ipc_codec_uses(s)?
+        let router_def = std.meta.declared_use(s, "vasa.core.ApiRouter")?
+        let policy_def = std.meta.declared_use(s, "vasa.core.CapabilityPolicy")?
+        let vec_def = std.meta.declared_use(s, "std.Vec")?
+        let join_def = std.meta.declared_use(s, "std.text.join")?
+
+        let str_ty = std.meta.push_ty(mut b, .Str)
+        let vec_str_ty = std.meta.push_ty(mut b, .Named { def: vec_def, args: [str_ty] })
+        let policy_ty = std.meta.push_ty(mut b, .Named { def: policy_def, args: [] })
+        let res_ty = std.meta.push_ty(mut b, .Named { def: u.res_def, args: [str_ty, str_ty] })
+        let self_srv_ty = std.meta.push_ty(mut b, .Named { def: s.target, args: [] })
+
+        // Item 0: `<Service>.commands() -> Vec<str>`
+        let seen_cmds: Vec<str> = []
+        let cmd_items: Vec<std.meta.ListItem> = []
+        for op in ops {
+            if op.symbol is .Some(_) || op.variadic_from is .Some(_) || op.ptr_params.len() > 0 {
+                fail std.meta.Refused {
+                    field: op.sig.name.clone(),
+                    reason: "@derive(vasa.core.Api) cannot annotate an extern C service",
+                }
+            }
+            if op.sig.name == "commands" || op.sig.name == "policy" || op.sig.name == "dispatch" {
+                fail std.meta.Refused {
+                    field: op.sig.name.clone(),
+                    reason: "IPC operation name `${op.sig.name}` is reserved by @derive(vasa.core.Api)",
+                }
+            }
+            if seen_cmds.contains(op.sig.name) {
+                fail std.meta.Refused {
+                    field: op.sig.name.clone(),
+                    reason: "duplicate IPC operation name `${op.sig.name}` in @derive(vasa.core.Api) service",
+                }
+            }
+            seen_cmds.push(op.sig.name.clone())
+            cmd_items.push(.Value { expr: std.meta.str_lit(mut b, op.sig.name) })
+        }
+        let cmds_body = std.meta.push_expr(mut b, .List { items: cmd_items, clause: .None })
+
+        // Item 1: `<Service>.policy() -> CapabilityPolicy`
+        let cmds_fn_def = std.meta.emitted_def(0u64)
+        let cmds_call = std.meta.fn_call(mut b, cmds_fn_def, [])
+        let origin_list = std.meta.push_expr(
+            mut b,
+            .List { items: [.Value { expr: std.meta.str_lit(mut b, "vasa://localhost") }], clause: .None },
+        )
+        let policy_body = std.meta.push_expr(
+            mut b,
+            .StructInit {
+                ty: policy_def,
+                type_args: [],
+                fields: [
+                    std.meta.FieldInit { name: "allow_all", value: std.meta.bool_lit(mut b, false) },
+                    std.meta.FieldInit { name: "allowed_cmds", value: cmds_call },
+                    std.meta.FieldInit { name: "allow_all_origins", value: std.meta.bool_lit(mut b, false) },
+                    std.meta.FieldInit { name: "allowed_origins", value: origin_list },
+                ],
+            },
+        )
+
+        // Item 2: `<Service>.dispatch(cmd: str, payload: str) -> Result<str, str> needs { <Service> }`
+        let dispatch_params: Vec<std.meta.ParamSig> = [
+            std.meta.ParamSig { name: "cmd", ty: str_ty, convention: .Read, attrs: [], refined: .None },
+            std.meta.ParamSig { name: "payload", ty: str_ty, convention: .Read, attrs: [], refined: .None },
+        ]
+        let arms: Vec<std.meta.MatchArm> = []
+        let idx = 0u64
+        for op in ops {
+            let pat = std.meta.str_pat(mut b, op.sig.name)
+            let arm_body = build_ipc_call_expr(
+                mut b,
+                s,
+                u,
+                op.sig,
+                std.meta.param(mut b, 1u32),
+                true,
+                s.target,
+                true,
+                str_ty,
+                std.meta.numbered("op", idx),
+                "IPC service operations cannot declare extra `needs`; declare dependencies on the implementing `layer` instead",
+            )?
+            arms.push(std.meta.arm(mut b, pat, arm_body))
+            idx += 1
+        }
+        let unk_parts = std.meta.push_expr(
+            mut b,
+            .List {
+                items: [
+                    .Value { expr: std.meta.str_lit(mut b, "unknown command `") },
+                    .Value { expr: std.meta.copy_expr(mut b, std.meta.param(mut b, 0u32)) },
+                    .Value { expr: std.meta.str_lit(mut b, "`") },
+                ],
+                clause: .None,
+            },
+        )
+        let unk_msg = std.meta.fn_call(
+            mut b,
+            join_def,
+            [std.meta.read_arg(unk_parts), std.meta.read_arg(std.meta.str_lit(mut b, ""))],
+        )
+        arms.push(
+            std.meta.arm(
+                mut b,
+                std.meta.wild_pat(mut b),
+                make_result_expr(mut b, u.res_def, str_ty, false, unk_msg),
+            ),
+        )
+        let dispatch_body = std.meta.match_expr(mut b, std.meta.param(mut b, 0u32), arms)
+
+        // Item 3: `layer <Service>.ApiRouter: vasa.core.ApiRouter needs { <Service> }`
+        let policy_fn_def = std.meta.emitted_def(1u64)
+        let dispatch_fn_def = std.meta.emitted_def(2u64)
+        let layer_cmds = std.meta.fn_call(mut b, cmds_fn_def, [])
+        let layer_policy = std.meta.fn_call(mut b, policy_fn_def, [])
+        let layer_dispatch = std.meta.fn_call(
+            mut b,
+            dispatch_fn_def,
+            [
+                std.meta.read_arg(std.meta.param(mut b, 0u32)),
+                std.meta.read_arg(std.meta.param(mut b, 1u32)),
+            ],
+        )
+
+        let items: Vec<std.meta.Item> = [
+            .Fn {
+                name: "${info.name}.commands",
+                params: [],
+                return_type: vec_str_ty,
+                needs: [],
+                overflow: .Default,
+                body: cmds_body,
+            },
+            .Fn {
+                name: "${info.name}.policy",
+                params: [],
+                return_type: policy_ty,
+                needs: [],
+                overflow: .Default,
+                body: policy_body,
+            },
+            .Fn {
+                name: "${info.name}.dispatch",
+                params: dispatch_params,
+                return_type: res_ty,
+                needs: [self_srv_ty],
+                overflow: .Default,
+                body: dispatch_body,
+            },
+            .Layer {
+                name: "${info.name}.ApiRouter",
+                params: [],
+                needs: [self_srv_ty],
+                ops: [
+                    std.meta.ImplFn { name: "commands", overflow: .Default, body: layer_cmds },
+                    std.meta.ImplFn { name: "policy", overflow: .Default, body: layer_policy },
+                    std.meta.ImplFn { name: "dispatch", overflow: .Default, body: layer_dispatch },
+                ],
+                target: .Some(router_def),
+            },
+        ]
+
+        std.meta.items(b, items)
+    } catch {
+        std.meta.Refused { field, reason } => .Refuse { field, reason }
+    }
+}
+
+@deriver(
+    derive_api,
+    outputs: [
+        "fn {T}.commands",
+        "fn {T}.policy",
+        "fn {T}.dispatch",
+        "layer {T}.ApiRouter",
+    ],
+    uses: [
+        vasa.core.ApiRouter,
+        vasa.core.CapabilityPolicy,
+        vasa.core.Error.describe,
+        std.Vec,
+        std.Result,
+        std.json.decode,
+        std.json.encode,
+        std.json.Bad.format,
+        std.text.join,
+    ],
+)
+pub trait Api {}

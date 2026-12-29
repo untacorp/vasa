@@ -17,8 +17,8 @@ test "CLI scaffolds a new vasa project with valid package.blood and HTML" {
         assert app_js.contains("from \"./vasa_api.js\"")
         assert api_js.contains("export async function greet(args)")
         assert api_dts.contains("export interface GreetArgs")
-        assert main_src.contains("@derive(vasa.core.Command)")
-        assert main_src.contains("vasa.webkit.run_router(")
+        assert main_src.contains("@derive(vasa.core.Api)")
+        assert main_src.contains("vasa.webkit.run_api(")
         assert assets_src.contains("namespace my_desktop_app") && assets_src.contains("bundled_assets()")
 
         let rc_num = run_new(NewArgs { dir: "1.0-my-app", app_name: .None, vasa_path: .Some("/tmp/vasa") })
@@ -92,11 +92,15 @@ test "vasa gen scans @derive(vasa.core.Command) with idempotency, keywords, bloc
             @derive(std.Json, Eq, Show)
             pub struct SumReq
             {
+                @std.Json(rename: "kind")
                 pub r#type: str
                 pub nested: Map<Map<str, i64>, Vec<u64>>
                 pub pair: (str, [u8])
                 pub note: Option<str>
             }
+
+            @derive(std.Json)
+            pub struct EmptyJson {}
 
             @derive(cli.Command)
             pub fn cli_only(x: str) -> str { x }
@@ -128,6 +132,30 @@ test "vasa gen scans @derive(vasa.core.Command) with idempotency, keywords, bloc
             @derive(vasa.core.Command)
             pub fn pair_sum(pair: (i64, i64)) -> i64 {
                 pair.0 + pair.1
+            }
+
+            @derive(vasa.core.Api) pub shareable service DemoServiceApi {
+                /// Health check inside service API.
+                fn svc_ping() -> str; fn svc_echo(
+                    /// parameter note inside multi-line header
+                    view text: str,
+                ) -> str
+                /// Default op with tricky literals inside body (`{`, `r#`, block str).
+                fn svc_default(raw: i64) -> i64 fails{vasa.core.Error} {
+                    let ch = '{'
+                    let raw_json = r#"{"k":"}"}"#
+                    let tmpl = \"\"\"
+            @derive(vasa.core.Command)
+            pub fn ignored_in_service_tmpl() -> str { "nope" }
+            \"\"\"
+                    raw
+                } }
+
+            @derive(vasa.core.Api)
+            pub service InlineEndApi { fn inline_tail() -> str }
+
+            pub layer DemoServiceApi.Live: DemoServiceApi {
+                fn not_an_ipc_op() -> str { "ignore" }
             }
             """
         std.sys.write_text("demo/src/commands.blood", src_code)?
@@ -163,7 +191,16 @@ test "vasa gen scans @derive(vasa.core.Command) with idempotency, keywords, bloc
         assert js.contains("return requireBridge().invoke(\"default\", _in);")
         assert js.contains("export async function opt_note(note)")
         assert js.contains("requireBridge().invoke(\"opt_note\", JSON.stringify(note === undefined ? null : note));")
+        assert dts.contains("export interface EmptyJson {\n}\n\n")
+        assert !dts.contains("@std.Json")
         assert dts.contains("export function pair_sum(pair: [number, number]): Promise<number>;\n")
+        assert dts.contains("export function svc_ping(): Promise<string>;\n")
+        assert dts.contains("export function svc_echo(text: string): Promise<string>;\n")
+        assert dts.contains("export function svc_default(raw: number): Promise<number>;\n")
+        assert dts.contains("export function inline_tail(): Promise<string>;\n")
+        assert !dts.contains("not_an_ipc_op") && !dts.contains("ignored_in_service_tmpl")
+        assert js.contains("export async function svc_ping()")
+        assert js.contains("const _vasaRaw = await requireBridge().invoke(\"svc_default\"") && !js.contains("const raw =")
         assert !js.contains("JSON.parse(raw);\n}\n\nexport async function cli_only")
 
         let assets_mod = std.sys.Fs.read_text("demo/src/vasa_assets.blood")?
@@ -199,5 +236,21 @@ test "vasa gen scans @derive(vasa.core.Command) with idempotency, keywords, bloc
             dts_out: .Some(""),
         })
         assert multi_rc == 1u8
+
+        // Duplicate command names across services/files must fail cleanly.
+        std.sys.Fs.make_dir_all("dup/src")?
+        std.sys.write_text(
+            "dup/src/dup.blood",
+            "namespace dup\n@derive(vasa.core.Api)\npub service A { fn ping() -> str }\n@derive(vasa.core.Command)\npub fn ping() -> str { \"x\" }\n",
+        )?
+        let dup_rc = run_gen(GenArgs {
+            src_dir: "dup/src",
+            ui_dir: "demo/ui",
+            module_ns: .None,
+            assets_out: .Some(""),
+            js_out: .Some(""),
+            dts_out: .Some(""),
+        })
+        assert dup_rc == 1u8
     }
 }

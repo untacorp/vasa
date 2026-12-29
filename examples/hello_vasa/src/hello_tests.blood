@@ -21,6 +21,8 @@ test "hello_vasa routes derived commands and vasa:// assets headlessly" {
     defer std.sync.Shared.release_mutex(move h)
     let config = vasa.core.WindowConfig { title: "Test Vasa", width: 800, height: 600 }
     provide {
+        HelloApi.Live,
+        HelloApi.ApiRouter,
         vasa.webkit.WebViewHost.Fake(h),
         std.sys.SystemStdio,
     } {
@@ -56,10 +58,13 @@ test "hello_vasa router blocks IPC from untrusted page origins" {
     let h = fake.share()
     defer std.sync.Shared.release_mutex(move h)
     let config = vasa.core.WindowConfig { title: "Untrusted Origin Test", width: 800, height: 600 }
-    let router = build_router()
     let assets = bundled_assets()
-    provide { vasa.webkit.WebViewHost.Fake(h) } {
-        vasa.webkit.run_router(config, .Uri("https://evil.example/"), router, assets)?
+    provide {
+        HelloApi.Live,
+        HelloApi.ApiRouter,
+        vasa.webkit.WebViewHost.Fake(h),
+    } {
+        vasa.webkit.run_api(config, .Uri("https://evil.example/"), assets)?
     }
 
     fake.with_mutex { st =>

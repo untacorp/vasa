@@ -9,10 +9,10 @@ Lightweight **Tauri-style WebView desktop app framework** for **Blood (`v0.0.25`
 
 Instead of bundling a separate browser engine like Electron, `vasa` attaches Blood logic directly to the host OS WebView using Blood's `service`/`layer` system and `std.meta` compile-time derivers:
 
-- [`pkg/core`](pkg/core/package.blood) (`vasa.core`, `caps: []`): Pure `WindowConfig`, origin- and command-checked `CapabilityPolicy` ACLs, `@derive(vasa.core.Command)` (`std.meta` deriver) + `CommandRouter`, token-authenticated top-frame JS runtime bridge (`init_script_with_token`), strict `sanitize_asset_path` / `sanitize_bundle_path` / `extract_origin` guards, and `vasa://` static asset router (`resolve_static_asset`).
-- [`pkg/webkit`](pkg/webkit/package.blood) (`vasa.webkit`): GTK 3 + WebKit2GTK 4.1 FFI boundary (`sys.blood`, audited against `bridge.h` and `/usr/include/webkitgtk-4.1/webkit2/webkit2.h` via `blood-bindgen check --strict`), refcounted C mailbox (`bridge.c`), secure `vasa://` URI protocol handler (`X-Content-Type-Options: nosniff`), navigation/origin-checked `eval_js_for_nav`, and `WebViewHost` service (`WebViewHost.Fake` + `WebViewHost.GtkWebKit`).
+- [`pkg/core`](pkg/core/package.blood) (`vasa.core`, `caps: []`): Pure `WindowConfig`, `WindowId`, `WindowEvent`, `ControlFlow`, origin- and command-checked `CapabilityPolicy` ACLs, `@derive(vasa.core.Api)` (`service` -> `ApiRouter` layer) + `@derive(vasa.core.Command)` (`std.meta` derivers), `CommandRouter`, token-authenticated top-frame JS runtime bridge (`init_script_with_token`), strict `sanitize_asset_path` / `sanitize_bundle_path` / `extract_origin` guards, and `vasa://` static asset router (`resolve_static_asset`).
+- [`pkg/webkit`](pkg/webkit/package.blood) (`vasa.webkit`): GTK 3 + WebKit2GTK 4.1 FFI boundary (`sys.blood`, audited against `bridge.h` and `/usr/include/webkitgtk-4.1/webkit2/webkit2.h` via `blood-bindgen check --strict`), refcounted C mailbox & handle table (`bridge.c`), secure `vasa://` URI protocol handler (`X-Content-Type-Options: nosniff`), navigation/origin-checked `eval_js_for_nav`, multi-window `AppLoop` + dynamic window controls, and `WebViewHost` service (`WebViewHost.Fake` + `WebViewHost.GtkWebKit`).
 - [`app/vasa`](app/vasa/package.blood) (`vasa`, entry `vasa.cli.main`): Project CLI (`vasa new`, `vasa doctor`, `vasa gen`, `vasa dev`).
-- [`examples/hello_vasa`](examples/hello_vasa/README.md): Multi-file HTML/CSS/ES-module desktop app served via `vasa://localhost/`, wired to `@derive(vasa.core.Command)` handlers and `vasa gen` bindings.
+- [`examples/hello_vasa`](examples/hello_vasa/README.md): Multi-file HTML/CSS/ES-module desktop app served via `vasa://localhost/`, wired to a `@derive(vasa.core.Api)` `service` (`HelloApi`) and `vasa gen` bindings.
 
 See [`docs/architecture.md`](docs/architecture.md) for IPC protocol details, memory/FFI ownership rules, and security invariants.
 
@@ -56,15 +56,19 @@ pub struct GreetArgs {
     pub name: str
 }
 
-@derive(vasa.core.Command)
-pub fn greet(args: GreetArgs) -> str {
-    "Hello, ${args.name}!"
+@derive(vasa.core.Api)
+pub service AppApi {
+    fn greet(args: GreetArgs) -> str;
+}
+
+pub layer AppApi.Live: AppApi {
+    fn greet(args: GreetArgs) -> str {
+        "Hello, ${args.name}!"
+    }
 }
 
 pub fn main() -> u8 {
     let config = vasa.core.WindowConfig { title: "Hello Vasa", width: 900, height: 600 }
-    let router = vasa.core.CommandRouter.new()
-    router.register("greet", Command_for_greet)
     let assets = [
         vasa.core.StaticAsset.from_text(
             "index.html",
@@ -73,12 +77,14 @@ pub fn main() -> u8 {
     ]
 
     provide {
+        AppApi.Live,
+        AppApi.ApiRouter,
         vasa.webkit.cabi.BridgeSys,
         vasa.webkit.cabi.WebKitSys,
         vasa.webkit.WebViewHost.GtkWebKit,
         std.sys.SystemStdio,
     } {
-        vasa.webkit.run_router(config, .Uri("vasa://localhost/index.html"), router, assets) catch {
+        vasa.webkit.run_api(config, .Uri("vasa://localhost/index.html"), assets) catch {
             err => {
                 std.sys.Stdio.eprintln(vasa.core.Error.describe(err))
                 return 1u8

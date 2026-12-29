@@ -1,10 +1,10 @@
 # `hello_vasa` Example
 
-Interactive multi-file desktop WebView app written in pure Blood + HTML/CSS/JS using `vasa.core` (`@derive(vasa.core.Command)`, `CommandRouter`), `vasa.webkit` (`vasa://localhost/` custom protocol + `WebKit2GTK 4.1`), and generated frontend bindings from `vasa gen` with **zero `std.Unsafe`**.
+Interactive multi-file desktop WebView app written in pure Blood + HTML/CSS/JS using `vasa.core` (`@derive(vasa.core.Api)`, `ApiRouter`), `vasa.webkit` (`vasa://localhost/` custom protocol + `WebKit2GTK 4.1`), and generated frontend bindings from `vasa gen` with **zero `std.Unsafe`**.
 
 ## Files
 
-- [`src/main.blood`](src/main.blood): `@derive(vasa.core.Command)` handlers (`greet`, `ping`) wired via `CommandRouter` and served over `vasa://localhost/index.html`.
+- [`src/main.blood`](src/main.blood): `@derive(vasa.core.Api)` service (`HelloApi`, ops `greet` and `ping`) + `HelloApi.Live` layer served over `vasa://localhost/index.html`.
 - [`src/vasa_assets.blood`](src/vasa_assets.blood): Generated embedded frontend asset table (`vasa gen`).
 - [`ui/`](ui/index.html): HTML/CSS/ES module frontend consuming generated `ui/vasa_api.js` (`ui/vasa_api.d.ts` for TypeScript checking).
 

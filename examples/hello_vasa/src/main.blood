@@ -1,4 +1,4 @@
-/// Interactive Tauri-style WebView desktop example using `@derive(vasa.core.Command)`,
+/// Interactive Tauri-style WebView desktop example using `@derive(vasa.core.Api)`,
 /// `vasa://` bundled UI assets, and generated frontend JS/TS IPC wrappers.
 namespace hello_vasa
 
@@ -13,35 +13,32 @@ pub struct GreetReply {
     pub runtime: str
 }
 
-/// Greets the desktop frontend using typed JSON deserialization and serialization.
-@derive(vasa.core.Command)
-pub fn greet(args: GreetArgs) -> GreetReply {
-    GreetReply {
-        message: "Hello from Blood 0.0.25 -> ${args.name}!",
-        runtime: "WebKitGTK + vasa://",
+@derive(vasa.core.Api)
+pub service HelloApi {
+    /// Greets the desktop frontend using typed JSON deserialization and serialization.
+    fn greet(args: GreetArgs) -> GreetReply;
+    /// Health-check IPC command returning `"pong"`.
+    fn ping() -> str;
+}
+
+pub layer HelloApi.Live: HelloApi {
+    fn greet(args: GreetArgs) -> GreetReply {
+        GreetReply {
+            message: "Hello from Blood 0.0.25 -> ${args.name}!",
+            runtime: "WebKitGTK + vasa://",
+        }
+    }
+
+    fn ping() -> str {
+        "pong"
     }
 }
 
-/// Health-check IPC command returning `"pong"`.
-@derive(vasa.core.Command)
-pub fn ping() -> str {
-    "pong"
-}
-
-pub fn build_router() -> vasa.core.CommandRouter {
-    let router = vasa.core.CommandRouter.new()
-    router.register("greet", Command_for_greet)
-    router.register("ping", Command_for_ping)
-    router
-}
-
-pub fn run_with_host(config: vasa.core.WindowConfig) -> u8 needs { vasa.webkit.WebViewHost, std.sys.Stdio } {
-    let router = build_router()
+pub fn run_with_host(config: vasa.core.WindowConfig) -> u8 needs { vasa.webkit.WebViewHost, vasa.core.ApiRouter, std.sys.Stdio } {
     let assets = bundled_assets()
-    vasa.webkit.run_router(
+    vasa.webkit.run_api(
         config,
         .Uri("vasa://localhost/index.html"),
-        router,
         assets,
     ) catch {
         err => {
@@ -60,6 +57,8 @@ pub fn main() -> u8 {
         devtools: true,
     }
     provide {
+        HelloApi.Live,
+        HelloApi.ApiRouter,
         vasa.webkit.cabi.BridgeSys,
         vasa.webkit.cabi.WebKitSys,
         vasa.webkit.WebViewHost.GtkWebKit,

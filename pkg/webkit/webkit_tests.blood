@@ -130,7 +130,7 @@ test "BridgeSys C mailbox allocates 64-hex token and enforces null/bounds safety
         vasa.webkit.cabi.BridgeSys.vasa_mbox_reject_uri(mbox, .Some(c"none"))
 
         let null_eval = try {
-            WebViewHost.eval_js(.None, "1+1")?
+            WebViewHost.eval_js(WindowHandle.invalid(), "1+1")?
             false
         } catch {
             vasa.core.Error.Platform { .. } => true
@@ -265,4 +265,426 @@ test "BridgeSys async emit/pump, bounded strlen, CAS retain, and close race safe
         vasa.webkit.cabi.BridgeSys.vasa_mbox_release_ref(mbox)
         vasa.webkit.cabi.BridgeSys.vasa_mbox_release_ref(mbox)
     }
+}
+
+test "BridgeSys multi-window loop manages distinct slots, CloseRequested, Destroyed, and null guards without display" {
+    provide { vasa.webkit.cabi.BridgeSys, vasa.webkit.cabi.WebKitSys, WebViewHost.GtkWebKit } {
+        let lp = vasa.webkit.cabi.BridgeSys.vasa_loop_new()
+        assert lp is .Some(_)
+        let ro_lp = lp.map { move p => std.ffi.Ptr.as_const(p) }
+        assert vasa.webkit.cabi.BridgeSys.vasa_loop_window_count(ro_lp) == 0u64
+
+        let m1 = vasa.webkit.cabi.BridgeSys.vasa_mbox_new(.None, .None, .None, .None, .None)
+        let m2 = vasa.webkit.cabi.BridgeSys.vasa_mbox_new(.None, .None, .None, .None, .None)
+        assert m1 is .Some(_) && m2 is .Some(_)
+
+        let w1 = vasa.webkit.cabi.BridgeSys.vasa_loop_attach(lp, m1)
+        let w2 = vasa.webkit.cabi.BridgeSys.vasa_loop_attach(lp, m2)
+        assert w1 == 1u64 && w2 == 2u64
+        assert vasa.webkit.cabi.BridgeSys.vasa_loop_window_count(ro_lp) == 2u64
+        assert vasa.webkit.cabi.BridgeSys.vasa_loop_window_mbox(lp, w1) is .Some(_)
+        assert vasa.webkit.cabi.BridgeSys.vasa_loop_window_mbox(lp, 999u64) is .None
+
+        // Async emit on window 1 and pump loop.
+        assert vasa.webkit.cabi.BridgeSys.vasa_mbox_emit_js_async(m1, .Some(c"window.a=1"), 10u64) == 1
+        assert vasa.webkit.cabi.BridgeSys.vasa_loop_pump_async(lp) == 1
+
+        // Request async close on window 2 (without intercept -> DESTROYED removed cleanly).
+        vasa.webkit.cabi.BridgeSys.vasa_mbox_request_close_async(m2)
+        assert vasa.webkit.cabi.BridgeSys.vasa_loop_pump_async(lp) == 1
+        assert vasa.webkit.cabi.BridgeSys.vasa_loop_window_count(ro_lp) == 1u64
+
+        let out_wid = Vec.filled<u64>(1u64, 0u64)
+        let out_kind = Vec.filled<i32>(1u64, 0)
+        let out_a0 = Vec.filled<i32>(1u64, 0)
+        let out_a1 = Vec.filled<i32>(1u64, 0)
+        assert vasa.webkit.cabi.BridgeSys.vasa_loop_poll_evt(lp, mut out_wid, mut out_kind, mut out_a0, mut out_a1) == 1
+        assert out_wid[0] == w2 && out_kind[0] == 7
+
+        // Window 1 explicit close via loop -> emits DESTROYED and count drops to 0.
+        assert vasa.webkit.cabi.BridgeSys.vasa_loop_close_window(lp, w1) == 1
+        assert vasa.webkit.cabi.BridgeSys.vasa_loop_close_window(lp, w1) == 0
+        assert vasa.webkit.cabi.BridgeSys.vasa_loop_window_count(ro_lp) == 0u64
+        assert vasa.webkit.cabi.BridgeSys.vasa_loop_poll_evt(lp, mut out_wid, mut out_kind, mut out_a0, mut out_a1) == 1
+        assert out_wid[0] == w1 && out_kind[0] == 7
+        assert vasa.webkit.cabi.BridgeSys.vasa_loop_poll_evt(lp, mut out_wid, mut out_kind, mut out_a0, mut out_a1) == 0
+
+        // Test intercepted close-request vs force-destroy + discard + opaque handle table without display.
+        let m3 = vasa.webkit.cabi.BridgeSys.vasa_mbox_new(.None, .None, .None, .None, .None)
+        assert m3 is .Some(_)
+        let h3 = vasa.webkit.cabi.BridgeSys.vasa_handle_register(m3)
+        assert h3 != 0u64
+        assert vasa.webkit.cabi.BridgeSys.vasa_handle_closed(h3) == 0
+        assert vasa.webkit.cabi.BridgeSys.vasa_handle_mbox(h3) is .Some(_)
+        let w3 = vasa.webkit.cabi.BridgeSys.vasa_loop_attach(lp, m3)
+        assert w3 == 3u64
+        vasa.webkit.cabi.BridgeSys.vasa_mbox_set_intercept_close(m3, 1)
+        // Queued script + request_close_async under intercept_close must flush script, emit CLOSE_REQUESTED, and stay live.
+        assert vasa.webkit.cabi.BridgeSys.vasa_mbox_emit_js_async(m3, .Some(c"window.x=1"), 10u64) == 1
+        vasa.webkit.cabi.BridgeSys.vasa_mbox_request_close_async(m3)
+        assert vasa.webkit.cabi.BridgeSys.vasa_mbox_emit_js_async(m3, .Some(c"window.y=2"), 10u64) == 1
+        assert vasa.webkit.cabi.BridgeSys.vasa_loop_pump_async(lp) == 1
+        assert vasa.webkit.cabi.BridgeSys.vasa_loop_window_count(ro_lp) == 1u64
+        assert vasa.webkit.cabi.BridgeSys.vasa_handle_closed(h3) == 0
+        assert vasa.webkit.cabi.BridgeSys.vasa_loop_poll_evt(lp, mut out_wid, mut out_kind, mut out_a0, mut out_a1) == 1
+        assert out_wid[0] == w3 && out_kind[0] == 6
+        // Subsequent pump without another close request returns normal running state.
+        assert vasa.webkit.cabi.BridgeSys.vasa_loop_pump_async(lp) == 1
+        assert vasa.webkit.cabi.BridgeSys.vasa_loop_poll_evt(lp, mut out_wid, mut out_kind, mut out_a0, mut out_a1) == 0
+
+        // Duplicate close_window after handle close must never UAF or duplicate DESTROYED.
+        vasa.webkit.cabi.BridgeSys.vasa_handle_close(h3)
+        assert vasa.webkit.cabi.BridgeSys.vasa_handle_closed(h3) == 1
+        assert vasa.webkit.cabi.BridgeSys.vasa_handle_mbox(h3) is .None
+        vasa.webkit.cabi.BridgeSys.vasa_handle_close(h3)
+        assert vasa.webkit.cabi.BridgeSys.vasa_loop_window_count(ro_lp) == 0u64
+        assert vasa.webkit.cabi.BridgeSys.vasa_loop_poll_evt(lp, mut out_wid, mut out_kind, mut out_a0, mut out_a1) == 1
+        assert out_wid[0] == w3 && out_kind[0] == 7
+        assert vasa.webkit.cabi.BridgeSys.vasa_loop_poll_evt(lp, mut out_wid, mut out_kind, mut out_a0, mut out_a1) == 0
+
+        // Discard silently removes unreturned slots without emitting DESTROYED.
+        let m4 = vasa.webkit.cabi.BridgeSys.vasa_mbox_new(.None, .None, .None, .None, .None)
+        assert m4 is .Some(_)
+        let w4 = vasa.webkit.cabi.BridgeSys.vasa_loop_attach(lp, m4)
+        assert w4 == 4u64
+        assert vasa.webkit.cabi.BridgeSys.vasa_loop_discard_window(lp, w4) == 1
+        assert vasa.webkit.cabi.BridgeSys.vasa_loop_poll_evt(lp, mut out_wid, mut out_kind, mut out_a0, mut out_a1) == 0
+
+        vasa.webkit.cabi.BridgeSys.vasa_loop_free(lp)
+        vasa.webkit.cabi.BridgeSys.vasa_mbox_free(m1)
+        vasa.webkit.cabi.BridgeSys.vasa_mbox_free(m2)
+        vasa.webkit.cabi.BridgeSys.vasa_mbox_free(m4)
+    }
+}
+
+test "AppLoop manages multiple windows, dynamic controls, CloseRequested, Resized, Focused, and per-window IPC" {
+    let policy = vasa.core.CapabilityPolicy { allow_all: false, allowed_cmds: ["rename"] }
+    let w1_assets = [vasa.core.StaticAsset.from_text("app.js", "console.log(1)")?]
+    let fake = std.sync.Shared.new_mutex(FakeHostState {})
+    defer std.sync.Shared.release_mutex(move fake)
+    let h = fake.share()
+    defer std.sync.Shared.release_mutex(move h)
+
+    let seen_events: Vec<str> = []
+    provide { WebViewHost.Fake(h) } {
+        let app = AppLoop.new()?
+        let win1 = app.open_window(
+            vasa.core.WindowConfig { title: "Main", width: 800, height: 600, min_width: .Some(320), min_height: .Some(240) },
+            .Uri("vasa://localhost/app.js"),
+            policy,
+            w1_assets,
+        )?
+        let win2 = app.open_window_with(
+            vasa.core.WindowConfig { title: "Settings", width: 480, height: 320, visible: false, decorations: false },
+            .Html("<h1>Prefs</h1>"),
+            policy,
+            [],
+            true,
+        )?
+        assert win1.raw == 1u64 && win2.raw == 2u64
+        assert app.window_count() == 2u64
+
+        app.set_title(win1, "Main - Updated")?
+        app.set_size(win1, 1024, 768)?
+        app.set_min_size(win1, .Some(400), .None)?
+        app.set_resizable(win2, false)?
+        app.set_decorations(win2, true)?
+        app.set_fullscreen(win1, true)?
+        app.set_visible(win2, true)?
+        app.focus(win2)?
+        let (cur_w, cur_h) = app.current_size(win1)?
+        assert cur_w == 1024 && cur_h == 768
+        app.emit_event(win2, "theme", "dark")?
+
+        // Inject UriRequest for win1, CloseRequested for win2, and IPC for win1.
+        fake.with_mutex { mut st =>
+            st.loop_events.push(HostLoopEvent {
+                window_id: win1,
+                kind: .UriRequest("vasa://localhost/app.js"),
+            })
+            st.loop_events.push(HostLoopEvent {
+                window_id: win1,
+                kind: .Ipc(vasa.core.IpcMessage {
+                    raw_json: "{\"id\":1,\"cmd\":\"rename\",\"payload\":\"Alpha\"}",
+                    origin_uri: "vasa://localhost/app.js",
+                    nav_id: 2u64,
+                }),
+            })
+            st.loop_events.push(HostLoopEvent {
+                window_id: win2,
+                kind: .Window(.CloseRequested),
+            })
+        }
+
+        let renamed_ok = ""
+        app.run(
+            { _wid, req => vasa.core.strict_app_only_navigation(req) },
+            { wid, cmd, payload =>
+                if cmd == "rename" && wid == win1 {
+                    renamed_ok = payload.clone()
+                    .Ok("renamed:${payload}")
+                } else {
+                    .Err("unknown")
+                }
+            },
+            { mut a, wid, evt =>
+                match evt {
+                    .Resized { width, height } => {
+                        seen_events.push("resized:${wid.raw}:${width}x${height}")
+                        .Continue
+                    }
+                    .Focused(f) => {
+                        seen_events.push("focused:${wid.raw}:${f}")
+                        .Continue
+                    }
+                    .CloseRequested => {
+                        seen_events.push("close_req:${wid.raw}")
+                        try {
+                            a.set_title(win1, "Alpha")?
+                        } catch {
+                            err => {
+                                let _ = vasa.core.Error.describe(err)
+                                assert false
+                            }
+                        }
+                        a.close_window(wid)
+                        .Exit
+                    }
+                    .Destroyed => {
+                        seen_events.push("destroyed:${wid.raw}")
+                        .Continue
+                    }
+                }
+            },
+        )?
+        assert renamed_ok == "Alpha"
+
+        fake.with_mutex { st =>
+            assert st.opened_titles.len() == 2u64
+            let .Some(w1s) = st.windows.get_view(win1.raw) else { assert false }
+            let .Some(w2s) = st.windows.get_view(win2.raw) else { assert false }
+            assert w1s.title == "Alpha"
+            assert w1s.fullscreen && w1s.min_width == .Some(400) && w1s.min_height is .None
+            assert w1s.uri_responses.len() == 1u64
+            assert w1s.evaled_scripts.len() == 1u64 && w1s.evaled_scripts[0].contains("renamed:Alpha")
+            assert !w2s.resizable && w2s.decorations && w2s.visible && w2s.closed
+            assert w2s.evaled_scripts.len() == 1u64 && w2s.evaled_scripts[0].contains("theme")
+        }
+        assert seen_events.contains("resized:1:1024x768")
+        assert seen_events.contains("focused:2:true")
+        assert seen_events.contains("close_req:2")
+    }
+}
+
+test "AppLoop validates dynamic setter bounds and handles close_on_request across windows" {
+    let policy = vasa.core.CapabilityPolicy { allow_all: false, allowed_cmds: ["ok"] }
+    let fake = std.sync.Shared.new_mutex(FakeHostState {})
+    defer std.sync.Shared.release_mutex(move fake)
+    let h = fake.share()
+    defer std.sync.Shared.release_mutex(move h)
+
+    provide { WebViewHost.Fake(h) } {
+        let app = AppLoop.new()?
+        let w1 = app.open_window(
+            vasa.core.WindowConfig { title: "First", width: 640, height: 480 },
+            .Html("<p>1</p>"),
+            policy,
+            [],
+        )?
+        let w2 = app.open_window(
+            vasa.core.WindowConfig { title: "Second", width: 640, height: 480 },
+            .Html("<p>2</p>"),
+            policy,
+            [],
+        )?
+
+        let bad_size = try {
+            app.set_size(w1, 0, 200)?
+            false
+        } catch {
+            vasa.core.Error.Config { .. } => true
+            vasa.core.Error.PermissionDenied { .. } | vasa.core.Error.IpcDecode { .. } | vasa.core.Error.InvalidPath { .. } | vasa.core.Error.Platform { .. } => false
+        }
+        assert bad_size
+
+        let bad_min = try {
+            app.set_min_size(w1, .Some(-1), .None)?
+            false
+        } catch {
+            vasa.core.Error.Config { .. } => true
+            vasa.core.Error.PermissionDenied { .. } | vasa.core.Error.IpcDecode { .. } | vasa.core.Error.InvalidPath { .. } | vasa.core.Error.Platform { .. } => false
+        }
+        assert bad_min
+
+        let bad_title = try {
+            app.set_title(w1, "Bad\0Nul")?
+            false
+        } catch {
+            vasa.core.Error.Platform { .. } => true
+            vasa.core.Error.Config { .. } | vasa.core.Error.PermissionDenied { .. } | vasa.core.Error.IpcDecode { .. } | vasa.core.Error.InvalidPath { .. } => false
+        }
+        assert bad_title
+
+        fake.with_mutex { mut st =>
+            // CloseRequested on w1 closes w1 (.Continue because w2 still open), then on w2 exits loop.
+            st.loop_events.push(HostLoopEvent { window_id: w1, kind: .Window(.CloseRequested) })
+            st.loop_events.push(HostLoopEvent { window_id: w2, kind: .Window(.CloseRequested) })
+        }
+
+        let remaining_after_first = 99u64
+        app.run(
+            { _wid, req => vasa.core.strict_app_only_navigation(req) },
+            { _wid, _cmd, _payload => .Ok("ok") },
+            { mut a, wid, evt =>
+                let flow = close_on_request(mut a, wid, evt)
+                if wid == w1 && (evt is .CloseRequested) {
+                    remaining_after_first = a.window_count()
+                }
+                flow
+            },
+        )?
+        assert remaining_after_first == 1u64
+        assert app.window_count() == 0u64
+    }
+}
+
+test "AppLoop.open_window_with error cleanup emits no phantom Destroyed event" {
+    let policy = vasa.core.CapabilityPolicy { allow_all: false, allowed_cmds: ["ok"] }
+    let fake = std.sync.Shared.new_mutex(FakeHostState {})
+    defer std.sync.Shared.release_mutex(move fake)
+    let h = fake.share()
+    defer std.sync.Shared.release_mutex(move h)
+
+    provide { WebViewHost.Fake(h) } {
+        let app = AppLoop.new()?
+        let failed = try {
+            let _ = app.open_window_with(
+                vasa.core.WindowConfig { title: "Good", width: 640, height: 480 },
+                .Uri("vasa://localhost/bad\0uri"),
+                policy,
+                [],
+                false,
+            )?
+            false
+        } catch {
+            vasa.core.Error.Platform { .. } => true
+            vasa.core.Error.Config { .. } | vasa.core.Error.PermissionDenied { .. } | vasa.core.Error.IpcDecode { .. } | vasa.core.Error.InvalidPath { .. } => false
+        }
+        assert failed
+        assert app.window_count() == 0u64
+        let evt = app.next_event { _wid, req => vasa.core.strict_app_only_navigation(req) }?
+        assert evt is .None
+        app.close()
+    }
+}
+
+@derive(Copy, std.Json, Eq, Show)
+pub struct CounterReq {
+    pub delta: i64
+}
+
+@derive(vasa.core.Api)
+pub service WebkitCounterApi {
+    fn inc(req: CounterReq) -> i64
+    fn current() -> i64
+}
+
+pub layer WebkitCounterApi.Live(state: std.sync.Shared<std.sync.Mutex<i64>>): WebkitCounterApi {
+    fn inc(req: CounterReq) -> i64 {
+        state.with_mutex { mut n =>
+            n += req.delta
+            n
+        }
+    }
+
+    fn current() -> i64 {
+        state.with_mutex { n => n }
+    }
+}
+
+test "run_api and AppLoop.run_api route IPC through @derive(vasa.core.Api) services headlessly" {
+    let count = std.sync.Shared.new_mutex(0i64)
+    defer std.sync.Shared.release_mutex(move count)
+    let count_for_api = count.share()
+    defer std.sync.Shared.release_mutex(move count_for_api)
+
+    let fake = std.sync.Shared.new_mutex(FakeHostState {
+        incoming_ipc: [
+            "{\"id\":1,\"cmd\":\"inc\",\"payload\":\"{\\\"delta\\\":5}\"}",
+            "{\"id\":2,\"cmd\":\"current\",\"payload\":\"\"}",
+            "{\"id\":3,\"cmd\":\"denied\",\"payload\":\"\"}",
+        ],
+    })
+    defer std.sync.Shared.release_mutex(move fake)
+    let h = fake.share()
+    defer std.sync.Shared.release_mutex(move h)
+
+    let cfg = vasa.core.WindowConfig { title: "Counter", width: 640, height: 480 }
+    provide {
+        WebkitCounterApi.Live(count_for_api),
+        WebkitCounterApi.ApiRouter,
+        WebViewHost.Fake(h),
+    } {
+        run_api(cfg, .Html("<h1>Counter</h1>"), [])?
+    }
+
+    fake.with_mutex { st =>
+        assert st.evaled_scripts.len() == 3u64
+        assert st.evaled_scripts[0].contains("\"ok\":true") && st.evaled_scripts[0].contains("\"data\":\"5\"")
+        assert st.evaled_scripts[1].contains("\"ok\":true") && st.evaled_scripts[1].contains("\"data\":\"5\"")
+        assert st.evaled_scripts[2].contains("capability denied")
+    }
+    count.with_mutex { n => assert n == 5i64 }
+
+    let count2 = std.sync.Shared.new_mutex(10i64)
+    defer std.sync.Shared.release_mutex(move count2)
+    let count2_api = count2.share()
+    defer std.sync.Shared.release_mutex(move count2_api)
+
+    let fake2 = std.sync.Shared.new_mutex(FakeHostState {})
+    defer std.sync.Shared.release_mutex(move fake2)
+    let h2 = fake2.share()
+    defer std.sync.Shared.release_mutex(move h2)
+
+    provide {
+        WebkitCounterApi.Live(count2_api),
+        WebkitCounterApi.ApiRouter,
+        WebViewHost.Fake(h2),
+    } {
+        let app = AppLoop.new()?
+        let w = app.open_api_window(cfg, .Html("<p>Multi</p>"), [])?
+        fake2.with_mutex { mut st =>
+            st.loop_events.push(HostLoopEvent {
+                window_id: w,
+                kind: .NavigationRequest(vasa.core.NavigationRequest {
+                    uri: "https://evil.example/",
+                    kind: .Navigation,
+                }),
+            })
+            st.loop_events.push(HostLoopEvent {
+                window_id: w,
+                kind: .Ipc(vasa.core.IpcMessage {
+                    raw_json: "{\"id\":4,\"cmd\":\"inc\",\"payload\":\"{\\\"delta\\\":7}\"}",
+                    origin_uri: "vasa://localhost/index.html",
+                    nav_id: 2u64,
+                }),
+            })
+            st.loop_events.push(HostLoopEvent {
+                window_id: w,
+                kind: .Window(.CloseRequested),
+            })
+        }
+        app.run_api(
+            { _wid, req => vasa.core.strict_app_only_navigation(req) },
+            close_on_request,
+        )?
+        fake2.with_mutex { st =>
+            let .Some(ws) = st.windows.get_view(w.raw) else { assert false }
+            assert ws.nav_intercept
+            assert ws.nav_decisions.len() == 1u64
+            assert ws.nav_decisions[0].0 == "https://evil.example/" && (ws.nav_decisions[0].1 is .Deny)
+        }
+    }
+
+    count2.with_mutex { n => assert n == 17i64 }
 }

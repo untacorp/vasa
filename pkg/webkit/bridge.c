@@ -59,6 +59,19 @@ extern int32_t g_signal_handler_is_connected(void *instance, unsigned long handl
 extern void g_signal_handler_disconnect(void *instance, unsigned long handler_id);
 extern void g_main_context_wakeup(void *context);
 extern void gtk_widget_destroy(void *widget);
+extern void gtk_widget_hide(void *widget);
+extern void gtk_widget_show_all(void *widget);
+extern int32_t gtk_widget_get_visible(void *widget);
+extern void gtk_widget_set_size_request(void *widget, int32_t width, int32_t height);
+extern void gtk_widget_add_events(void *widget, int32_t events);
+extern void gtk_window_set_title(void *window, const char *title);
+extern void gtk_window_resize(void *window, int32_t width, int32_t height);
+extern void gtk_window_get_size(void *window, int32_t *width, int32_t *height);
+extern void gtk_window_set_resizable(void *window, int32_t resizable);
+extern void gtk_window_set_decorated(void *window, int32_t setting);
+extern void gtk_window_fullscreen(void *window);
+extern void gtk_window_unfullscreen(void *window);
+extern void gtk_window_present(void *window);
 extern int32_t gtk_show_uri_on_window(
     void *parent,
     const char *uri,
@@ -98,6 +111,30 @@ typedef struct vasa_script_node {
     uint64_t nav_id;
 } vasa_script_node_t;
 
+typedef struct vasa_loop vasa_loop_t;
+
+enum {
+    VASA_EVT_URI_REQUEST = 1,
+    VASA_EVT_NAV_REQUEST = 2,
+    VASA_EVT_IPC = 3,
+    VASA_EVT_RESIZED = 4,
+    VASA_EVT_FOCUSED = 5,
+    VASA_EVT_CLOSE_REQUESTED = 6,
+    VASA_EVT_DESTROYED = 7
+};
+
+enum {
+    VASA_GDK_FOCUS_CHANGE_MASK = 1 << 14
+};
+
+typedef struct vasa_loop_evt {
+    struct vasa_loop_evt *next;
+    uint64_t window_id;
+    int32_t kind;
+    int32_t arg0;
+    int32_t arg1;
+} vasa_loop_evt_t;
+
 typedef struct {
     vasa_ipc_node_t *ipc_head;
     vasa_ipc_node_t *ipc_tail;
@@ -116,22 +153,161 @@ typedef struct {
     void *webview;
     void *web_context;
     void *ucm;
+    vasa_loop_t *loop;
+    uint64_t loop_window_id;
+    uint64_t handle_id;
     unsigned long destroy_sig_id;
     unsigned long load_sig_id;
     unsigned long fail_sig_id;
     unsigned long msg_sig_id;
     unsigned long policy_sig_id;
+    unsigned long delete_sig_id;
+    unsigned long size_alloc_sig_id;
+    unsigned long focus_in_sig_id;
+    unsigned long focus_out_sig_id;
     uint64_t nav_id;
     int32_t ref_count;
     int32_t closed;
     int32_t released;
     int32_t close_requested;
     int32_t intercept_nav;
+    int32_t intercept_close;
     int32_t load_committed;
     int32_t load_failed;
     int32_t has_ever_committed;
+    int32_t last_width;
+    int32_t last_height;
+    int32_t last_focused;
     char ipc_token[65];
 } vasa_mbox_t;
+
+typedef struct {
+    uint64_t id;
+    vasa_mbox_t *mbox;
+} vasa_loop_slot_t;
+
+struct vasa_loop {
+    vasa_loop_evt_t *evt_head;
+    vasa_loop_evt_t *evt_tail;
+    vasa_loop_slot_t *slots;
+    uint64_t slot_count;
+    uint64_t slot_cap;
+    uint64_t next_window_id;
+    pthread_mutex_t evt_lock;
+    int32_t evt_lock_init;
+    int32_t ref_count;
+    int32_t freed;
+};
+
+typedef struct {
+    uint64_t id;
+    vasa_mbox_t *mbox;
+} vasa_handle_entry_t;
+
+static pthread_mutex_t g_vasa_handle_lock = PTHREAD_MUTEX_INITIALIZER;
+static vasa_handle_entry_t *g_vasa_handles = NULL;
+static uint64_t g_vasa_handle_count = 0;
+static uint64_t g_vasa_handle_cap = 0;
+static uint64_t g_vasa_next_handle_id = 1;
+
+static void vasa_handle_unregister_locked(vasa_mbox_t *m) {
+    if (m == NULL || m->handle_id == 0) {
+        return;
+    }
+    uint64_t target_id = m->handle_id;
+    m->handle_id = 0;
+    for (uint64_t i = 0; i < g_vasa_handle_count; i++) {
+        if (g_vasa_handles[i].id == target_id) {
+            uint64_t last = g_vasa_handle_count - 1;
+            if (i != last) {
+                g_vasa_handles[i] = g_vasa_handles[last];
+            }
+            g_vasa_handle_count--;
+            return;
+        }
+    }
+}
+
+uint64_t vasa_handle_register(void *mbox_ptr) {
+    vasa_mbox_t *m = (vasa_mbox_t *)mbox_ptr;
+    if (m == NULL) {
+        return 0;
+    }
+    pthread_mutex_lock(&g_vasa_handle_lock);
+    if (__atomic_load_n(&m->released, __ATOMIC_ACQUIRE)
+        || __atomic_load_n(&m->closed, __ATOMIC_ACQUIRE)) {
+        pthread_mutex_unlock(&g_vasa_handle_lock);
+        return 0;
+    }
+    if (m->handle_id != 0) {
+        uint64_t existing = m->handle_id;
+        pthread_mutex_unlock(&g_vasa_handle_lock);
+        return existing;
+    }
+    if (g_vasa_handle_count == g_vasa_handle_cap) {
+        uint64_t next_cap = g_vasa_handle_cap == 0 ? 8 : g_vasa_handle_cap * 2;
+        if (next_cap < g_vasa_handle_cap
+            || next_cap > (uint64_t)(SIZE_MAX / sizeof(vasa_handle_entry_t))) {
+            pthread_mutex_unlock(&g_vasa_handle_lock);
+            return 0;
+        }
+        vasa_handle_entry_t *next = (vasa_handle_entry_t *)realloc(
+            g_vasa_handles,
+            (size_t)(next_cap * sizeof(vasa_handle_entry_t))
+        );
+        if (next == NULL) {
+            pthread_mutex_unlock(&g_vasa_handle_lock);
+            return 0;
+        }
+        g_vasa_handles = next;
+        g_vasa_handle_cap = next_cap;
+    }
+    uint64_t id = g_vasa_next_handle_id++;
+    if (id == 0 || id == UINT64_MAX) {
+        id = g_vasa_next_handle_id++;
+    }
+    m->handle_id = id;
+    g_vasa_handles[g_vasa_handle_count].id = id;
+    g_vasa_handles[g_vasa_handle_count].mbox = m;
+    g_vasa_handle_count++;
+    pthread_mutex_unlock(&g_vasa_handle_lock);
+    return id;
+}
+
+static vasa_mbox_t *vasa_handle_find_locked(uint64_t handle_id) {
+    if (handle_id == 0 || handle_id == UINT64_MAX || g_vasa_handles == NULL) {
+        return NULL;
+    }
+    for (uint64_t i = 0; i < g_vasa_handle_count; i++) {
+        if (g_vasa_handles[i].id == handle_id) {
+            return g_vasa_handles[i].mbox;
+        }
+    }
+    return NULL;
+}
+
+void *vasa_handle_mbox(uint64_t handle_id) {
+    pthread_mutex_lock(&g_vasa_handle_lock);
+    vasa_mbox_t *m = vasa_handle_find_locked(handle_id);
+    if (m != NULL && __atomic_load_n(&m->released, __ATOMIC_ACQUIRE)) {
+        m = NULL;
+    }
+    pthread_mutex_unlock(&g_vasa_handle_lock);
+    return m;
+}
+
+int32_t vasa_handle_closed(uint64_t handle_id) {
+    pthread_mutex_lock(&g_vasa_handle_lock);
+    vasa_mbox_t *m = vasa_handle_find_locked(handle_id);
+    int32_t is_closed = 1;
+    if (m != NULL
+        && !__atomic_load_n(&m->released, __ATOMIC_ACQUIRE)
+        && !__atomic_load_n(&m->closed, __ATOMIC_ACQUIRE)) {
+        is_closed = 0;
+    }
+    pthread_mutex_unlock(&g_vasa_handle_lock);
+    return is_closed;
+}
 
 static int vasa_fill_random_hex(char out_hex[65]) {
     uint8_t raw[32];
@@ -257,6 +433,110 @@ static void vasa_clear_uris(vasa_mbox_t *m) {
     }
 }
 
+static void vasa_loop_retain_internal(vasa_loop_t *loop) {
+    if (loop == NULL) {
+        return;
+    }
+    int32_t cur = __atomic_load_n(&loop->ref_count, __ATOMIC_RELAXED);
+    while (cur > 0 && cur < INT32_MAX) {
+        if (__atomic_compare_exchange_n(&loop->ref_count, &cur, cur + 1, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+            return;
+        }
+    }
+}
+
+static void vasa_loop_release_internal(vasa_loop_t *loop) {
+    if (loop == NULL) {
+        return;
+    }
+    int32_t remaining = __atomic_sub_fetch(&loop->ref_count, 1, __ATOMIC_ACQ_REL);
+    if (remaining > 0) {
+        return;
+    }
+    if (loop->evt_lock_init) {
+        pthread_mutex_lock(&loop->evt_lock);
+        vasa_loop_evt_t *cur = loop->evt_head;
+        loop->evt_head = NULL;
+        loop->evt_tail = NULL;
+        pthread_mutex_unlock(&loop->evt_lock);
+        while (cur != NULL) {
+            vasa_loop_evt_t *next = cur->next;
+            free(cur);
+            cur = next;
+        }
+        pthread_mutex_destroy(&loop->evt_lock);
+        loop->evt_lock_init = 0;
+    }
+    if (loop->slots != NULL) {
+        free(loop->slots);
+        loop->slots = NULL;
+    }
+    free(loop);
+}
+
+static void vasa_loop_push_evt(
+    vasa_loop_t *loop,
+    uint64_t window_id,
+    int32_t kind,
+    int32_t arg0,
+    int32_t arg1
+) {
+    if (loop == NULL || window_id == 0 || !loop->evt_lock_init
+        || __atomic_load_n(&loop->freed, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+    vasa_loop_evt_t *evt = (vasa_loop_evt_t *)calloc(1, sizeof(vasa_loop_evt_t));
+    if (evt == NULL) {
+        return;
+    }
+    evt->next = NULL;
+    evt->window_id = window_id;
+    evt->kind = kind;
+    evt->arg0 = arg0;
+    evt->arg1 = arg1;
+    pthread_mutex_lock(&loop->evt_lock);
+    if (__atomic_load_n(&loop->freed, __ATOMIC_ACQUIRE)) {
+        pthread_mutex_unlock(&loop->evt_lock);
+        free(evt);
+        return;
+    }
+    if (loop->evt_tail != NULL) {
+        loop->evt_tail->next = evt;
+    } else {
+        loop->evt_head = evt;
+    }
+    loop->evt_tail = evt;
+    pthread_mutex_unlock(&loop->evt_lock);
+    g_main_context_wakeup(NULL);
+}
+
+static void vasa_loop_strip_window_evts(vasa_loop_t *loop, uint64_t window_id) {
+    if (loop == NULL || !loop->evt_lock_init || window_id == 0) {
+        return;
+    }
+    pthread_mutex_lock(&loop->evt_lock);
+    vasa_loop_evt_t *prev = NULL;
+    vasa_loop_evt_t *cur = loop->evt_head;
+    while (cur != NULL) {
+        vasa_loop_evt_t *next = cur->next;
+        if (cur->window_id == window_id) {
+            if (prev != NULL) {
+                prev->next = next;
+            } else {
+                loop->evt_head = next;
+            }
+            if (loop->evt_tail == cur) {
+                loop->evt_tail = prev;
+            }
+            free(cur);
+        } else {
+            prev = cur;
+        }
+        cur = next;
+    }
+    pthread_mutex_unlock(&loop->evt_lock);
+}
+
 static void vasa_mbox_release(vasa_mbox_t *m) {
     if (m == NULL) {
         return;
@@ -285,6 +565,11 @@ static void vasa_mbox_release(vasa_mbox_t *m) {
     if (m->out_lock_init) {
         pthread_mutex_destroy(&m->out_lock);
         m->out_lock_init = 0;
+    }
+    if (m->loop != NULL) {
+        vasa_loop_t *loop = m->loop;
+        m->loop = NULL;
+        vasa_loop_release_internal(loop);
     }
     free(m);
 }
@@ -372,6 +657,8 @@ static void vasa_on_window_destroy(void *widget, void *data) {
     vasa_mbox_t *m = (vasa_mbox_t *)data;
     if (m != NULL) {
         __atomic_store_n(&m->closed, 1, __ATOMIC_RELEASE);
+        vasa_clear_uris(m);
+        vasa_clear_navs(m);
         m->window = NULL;
         m->vbox = NULL;
         m->webview = NULL;
@@ -381,7 +668,84 @@ static void vasa_on_window_destroy(void *widget, void *data) {
         m->fail_sig_id = 0;
         m->msg_sig_id = 0;
         m->policy_sig_id = 0;
+        m->delete_sig_id = 0;
+        m->size_alloc_sig_id = 0;
+        m->focus_in_sig_id = 0;
+        m->focus_out_sig_id = 0;
+        if (m->loop != NULL && m->loop_window_id != 0) {
+            vasa_loop_push_evt(m->loop, m->loop_window_id, VASA_EVT_DESTROYED, 0, 0);
+        }
     }
+}
+
+static int32_t vasa_on_delete_event(void *widget, void *event, void *data) {
+    (void)widget;
+    (void)event;
+    vasa_mbox_t *m = (vasa_mbox_t *)data;
+    if (m == NULL || __atomic_load_n(&m->closed, __ATOMIC_ACQUIRE)
+        || __atomic_load_n(&m->released, __ATOMIC_ACQUIRE)) {
+        return 0;
+    }
+    if (__atomic_load_n(&m->intercept_close, __ATOMIC_ACQUIRE)
+        && m->loop != NULL && m->loop_window_id != 0) {
+        vasa_loop_push_evt(m->loop, m->loop_window_id, VASA_EVT_CLOSE_REQUESTED, 0, 0);
+        return 1;
+    }
+    return 0;
+}
+
+static void vasa_on_size_allocate(void *widget, void *allocation, void *data) {
+    (void)allocation;
+    vasa_mbox_t *m = (vasa_mbox_t *)data;
+    if (m == NULL || m->window == NULL || widget != m->window
+        || __atomic_load_n(&m->closed, __ATOMIC_ACQUIRE)
+        || __atomic_load_n(&m->released, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+    int32_t w = 0;
+    int32_t h = 0;
+    gtk_window_get_size(m->window, &w, &h);
+    if (w > 0 && h > 0 && (w != m->last_width || h != m->last_height)) {
+        m->last_width = w;
+        m->last_height = h;
+        if (m->loop != NULL && m->loop_window_id != 0) {
+            vasa_loop_push_evt(m->loop, m->loop_window_id, VASA_EVT_RESIZED, w, h);
+        }
+    }
+}
+
+static int32_t vasa_on_focus_in_event(void *widget, void *event, void *data) {
+    (void)widget;
+    (void)event;
+    vasa_mbox_t *m = (vasa_mbox_t *)data;
+    if (m == NULL || __atomic_load_n(&m->closed, __ATOMIC_ACQUIRE)
+        || __atomic_load_n(&m->released, __ATOMIC_ACQUIRE)) {
+        return 0;
+    }
+    if (m->last_focused != 1) {
+        m->last_focused = 1;
+        if (m->loop != NULL && m->loop_window_id != 0) {
+            vasa_loop_push_evt(m->loop, m->loop_window_id, VASA_EVT_FOCUSED, 1, 0);
+        }
+    }
+    return 0;
+}
+
+static int32_t vasa_on_focus_out_event(void *widget, void *event, void *data) {
+    (void)widget;
+    (void)event;
+    vasa_mbox_t *m = (vasa_mbox_t *)data;
+    if (m == NULL || __atomic_load_n(&m->closed, __ATOMIC_ACQUIRE)
+        || __atomic_load_n(&m->released, __ATOMIC_ACQUIRE)) {
+        return 0;
+    }
+    if (m->last_focused != 0) {
+        m->last_focused = 0;
+        if (m->loop != NULL && m->loop_window_id != 0) {
+            vasa_loop_push_evt(m->loop, m->loop_window_id, VASA_EVT_FOCUSED, 0, 0);
+        }
+    }
+    return 0;
 }
 
 static int32_t vasa_is_safe_external_uri_c(const char *uri) {
@@ -522,6 +886,9 @@ static int32_t vasa_on_decide_policy(
         m->nav_head = node;
     }
     m->nav_tail = node;
+    if (m->loop != NULL && m->loop_window_id != 0) {
+        vasa_loop_push_evt(m->loop, m->loop_window_id, VASA_EVT_NAV_REQUEST, 0, 0);
+    }
     return 1;
 }
 
@@ -620,6 +987,9 @@ static void vasa_on_script_message(void *manager, void *js_result, void *data) {
         m->ipc_head = node;
     }
     m->ipc_tail = node;
+    if (m->loop != NULL && m->loop_window_id != 0) {
+        vasa_loop_push_evt(m->loop, m->loop_window_id, VASA_EVT_IPC, 0, 0);
+    }
 }
 
 static void vasa_on_uri_scheme(void *request, void *data) {
@@ -654,6 +1024,9 @@ static void vasa_on_uri_scheme(void *request, void *data) {
         m->uri_head = node;
     }
     m->uri_tail = node;
+    if (m->loop != NULL && m->loop_window_id != 0) {
+        vasa_loop_push_evt(m->loop, m->loop_window_id, VASA_EVT_URI_REQUEST, 0, 0);
+    }
 }
 
 void *vasa_mbox_new(void *window, void *vbox, void *webview, void *web_context, void *ucm) {
@@ -681,9 +1054,13 @@ void *vasa_mbox_new(void *window, void *vbox, void *webview, void *web_context, 
     m->released = 0;
     m->close_requested = 0;
     m->intercept_nav = 0;
+    m->intercept_close = 0;
     m->load_committed = 0;
     m->load_failed = 0;
     m->has_ever_committed = 0;
+    m->last_width = -1;
+    m->last_height = -1;
+    m->last_focused = -1;
     return m;
 }
 
@@ -805,6 +1182,122 @@ void vasa_mbox_set_signals(
     m->policy_sig_id = policy_id;
 }
 
+void vasa_mbox_set_window_signals(
+    void *mbox,
+    unsigned long delete_id,
+    unsigned long size_alloc_id,
+    unsigned long focus_in_id,
+    unsigned long focus_out_id
+) {
+    vasa_mbox_t *m = (vasa_mbox_t *)mbox;
+    if (m == NULL) {
+        return;
+    }
+    m->delete_sig_id = delete_id;
+    m->size_alloc_sig_id = size_alloc_id;
+    m->focus_in_sig_id = focus_in_id;
+    m->focus_out_sig_id = focus_out_id;
+    if (m->window != NULL) {
+        gtk_widget_add_events(m->window, VASA_GDK_FOCUS_CHANGE_MASK);
+    }
+}
+
+void vasa_mbox_set_intercept_close(void *mbox, int32_t enabled) {
+    vasa_mbox_t *m = (vasa_mbox_t *)mbox;
+    if (m != NULL) {
+        __atomic_store_n(&m->intercept_close, enabled != 0 ? 1 : 0, __ATOMIC_RELEASE);
+    }
+}
+
+static int32_t vasa_mbox_window_live(const vasa_mbox_t *m) {
+    return m != NULL && m->window != NULL
+        && !__atomic_load_n(&m->closed, __ATOMIC_ACQUIRE)
+        && !__atomic_load_n(&m->released, __ATOMIC_ACQUIRE);
+}
+
+void vasa_mbox_set_title(void *mbox, const char *title) {
+    vasa_mbox_t *m = (vasa_mbox_t *)mbox;
+    if (vasa_mbox_window_live(m) && title != NULL) {
+        gtk_window_set_title(m->window, title);
+    }
+}
+
+void vasa_mbox_set_size(void *mbox, int32_t width, int32_t height) {
+    vasa_mbox_t *m = (vasa_mbox_t *)mbox;
+    if (vasa_mbox_window_live(m) && width > 0 && height > 0) {
+        gtk_window_resize(m->window, width, height);
+    }
+}
+
+void vasa_mbox_set_min_size(void *mbox, int32_t min_width, int32_t min_height) {
+    vasa_mbox_t *m = (vasa_mbox_t *)mbox;
+    if (vasa_mbox_window_live(m)) {
+        int32_t w = min_width > 0 ? min_width : -1;
+        int32_t h = min_height > 0 ? min_height : -1;
+        void *target = m->vbox != NULL ? m->vbox : m->window;
+        gtk_widget_set_size_request(target, w, h);
+    }
+}
+
+void vasa_mbox_set_resizable(void *mbox, int32_t resizable) {
+    vasa_mbox_t *m = (vasa_mbox_t *)mbox;
+    if (vasa_mbox_window_live(m)) {
+        gtk_window_set_resizable(m->window, resizable != 0 ? 1 : 0);
+    }
+}
+
+void vasa_mbox_set_decorations(void *mbox, int32_t decorations) {
+    vasa_mbox_t *m = (vasa_mbox_t *)mbox;
+    if (vasa_mbox_window_live(m)) {
+        gtk_window_set_decorated(m->window, decorations != 0 ? 1 : 0);
+    }
+}
+
+void vasa_mbox_set_fullscreen(void *mbox, int32_t fullscreen) {
+    vasa_mbox_t *m = (vasa_mbox_t *)mbox;
+    if (vasa_mbox_window_live(m)) {
+        if (fullscreen != 0) {
+            gtk_window_fullscreen(m->window);
+        } else {
+            gtk_window_unfullscreen(m->window);
+        }
+    }
+}
+
+void vasa_mbox_set_visible(void *mbox, int32_t visible) {
+    vasa_mbox_t *m = (vasa_mbox_t *)mbox;
+    if (vasa_mbox_window_live(m)) {
+        if (visible != 0) {
+            gtk_widget_show_all(m->window);
+        } else {
+            gtk_widget_hide(m->window);
+        }
+    }
+}
+
+void vasa_mbox_focus(void *mbox) {
+    vasa_mbox_t *m = (vasa_mbox_t *)mbox;
+    if (vasa_mbox_window_live(m)) {
+        if (!gtk_widget_get_visible(m->window)) {
+            gtk_widget_show_all(m->window);
+        }
+        gtk_window_present(m->window);
+    }
+}
+
+int32_t vasa_mbox_get_size(const void *mbox, int32_t *out_w, int32_t *out_h) {
+    const vasa_mbox_t *m = (const vasa_mbox_t *)mbox;
+    if (!vasa_mbox_window_live(m) || out_w == NULL || out_h == NULL) {
+        return 0;
+    }
+    int32_t w = 0;
+    int32_t h = 0;
+    gtk_window_get_size(m->window, &w, &h);
+    *out_w = w;
+    *out_h = h;
+    return 1;
+}
+
 void vasa_mbox_set_nav_intercept(void *mbox, int32_t enabled) {
     vasa_mbox_t *m = (vasa_mbox_t *)mbox;
     if (m != NULL) {
@@ -822,17 +1315,11 @@ static void vasa_disconnect_if_connected(void *instance, unsigned long *sig_id) 
     }
 }
 
-void vasa_mbox_free(void *mbox) {
-    vasa_mbox_t *m = (vasa_mbox_t *)mbox;
+static void vasa_mbox_shutdown_widgets(vasa_mbox_t *m) {
     if (m == NULL) {
         return;
     }
-    int32_t already_released = __atomic_exchange_n(&m->released, 1, __ATOMIC_ACQ_REL);
-    if (already_released) {
-        return;
-    }
     __atomic_store_n(&m->closed, 1, __ATOMIC_RELEASE);
-
     vasa_clear_ipc(m);
     vasa_clear_uris(m);
     vasa_clear_navs(m);
@@ -845,12 +1332,15 @@ void vasa_mbox_free(void *mbox) {
         pthread_mutex_unlock(&m->out_lock);
         vasa_free_script_list(out_nodes);
     }
-
     if (m->window != NULL) {
         vasa_disconnect_if_connected(m->ucm, &m->msg_sig_id);
         vasa_disconnect_if_connected(m->webview, &m->policy_sig_id);
         vasa_disconnect_if_connected(m->webview, &m->load_sig_id);
         vasa_disconnect_if_connected(m->webview, &m->fail_sig_id);
+        vasa_disconnect_if_connected(m->window, &m->delete_sig_id);
+        vasa_disconnect_if_connected(m->window, &m->size_alloc_sig_id);
+        vasa_disconnect_if_connected(m->window, &m->focus_in_sig_id);
+        vasa_disconnect_if_connected(m->window, &m->focus_out_sig_id);
         vasa_disconnect_if_connected(m->window, &m->destroy_sig_id);
         void *win = m->window;
         m->window = NULL;
@@ -864,7 +1354,65 @@ void vasa_mbox_free(void *mbox) {
         m->web_context = NULL;
         g_object_unref(ctx);
     }
+}
+
+static vasa_loop_slot_t *vasa_loop_find_slot(
+    const vasa_loop_t *loop,
+    uint64_t window_id,
+    uint64_t *out_idx
+);
+static void vasa_loop_remove_slot_at(vasa_loop_t *loop, uint64_t idx);
+
+static void vasa_mbox_dispose_released(vasa_mbox_t *m) {
+    if (m == NULL) {
+        return;
+    }
+    vasa_loop_t *lp = m->loop;
+    uint64_t wid = m->loop_window_id;
+    if (lp != NULL && wid != 0) {
+        uint64_t idx = 0;
+        if (vasa_loop_find_slot(lp, wid, &idx) != NULL) {
+            vasa_loop_strip_window_evts(lp, wid);
+            vasa_loop_remove_slot_at(lp, idx);
+            if (!__atomic_load_n(&lp->freed, __ATOMIC_ACQUIRE)) {
+                vasa_loop_push_evt(lp, wid, VASA_EVT_DESTROYED, 0, 0);
+            }
+        }
+    }
+    vasa_mbox_shutdown_widgets(m);
     vasa_mbox_release(m);
+}
+
+void vasa_mbox_free(void *mbox) {
+    vasa_mbox_t *m = (vasa_mbox_t *)mbox;
+    if (m == NULL) {
+        return;
+    }
+    pthread_mutex_lock(&g_vasa_handle_lock);
+    int32_t already_released = __atomic_exchange_n(&m->released, 1, __ATOMIC_ACQ_REL);
+    if (!already_released) {
+        vasa_handle_unregister_locked(m);
+    }
+    pthread_mutex_unlock(&g_vasa_handle_lock);
+    if (already_released) {
+        return;
+    }
+    vasa_mbox_dispose_released(m);
+}
+
+void vasa_handle_close(uint64_t handle_id) {
+    pthread_mutex_lock(&g_vasa_handle_lock);
+    vasa_mbox_t *m = vasa_handle_find_locked(handle_id);
+    int32_t should_dispose = 0;
+    if (m != NULL) {
+        vasa_handle_unregister_locked(m);
+        int32_t already_released = __atomic_exchange_n(&m->released, 1, __ATOMIC_ACQ_REL);
+        should_dispose = !already_released;
+    }
+    pthread_mutex_unlock(&g_vasa_handle_lock);
+    if (should_dispose) {
+        vasa_mbox_dispose_released(m);
+    }
 }
 
 int32_t vasa_mbox_copy_token(const void *mbox, uint8_t *out, uint64_t cap) {
@@ -1215,10 +1763,11 @@ int32_t vasa_mbox_emit_js_async(void *mbox, const char *script, uint64_t len) {
     node->len = len;
     node->nav_id = 0;
 
+    int32_t intercept = __atomic_load_n(&m->intercept_close, __ATOMIC_ACQUIRE);
     pthread_mutex_lock(&m->out_lock);
     int32_t inactive = __atomic_load_n(&m->closed, __ATOMIC_ACQUIRE)
         || __atomic_load_n(&m->released, __ATOMIC_ACQUIRE)
-        || m->close_requested;
+        || (m->close_requested && !intercept);
     if (!inactive) {
         if (m->out_tail != NULL) {
             m->out_tail->next = node;
@@ -1254,14 +1803,18 @@ int32_t vasa_mbox_pump_async(void *mbox) {
     if (m == NULL || !m->out_lock_init || __atomic_load_n(&m->released, __ATOMIC_ACQUIRE)) {
         return 1;
     }
+    int32_t intercept = __atomic_load_n(&m->intercept_close, __ATOMIC_ACQUIRE);
     pthread_mutex_lock(&m->out_lock);
     vasa_script_node_t *cur = m->out_head;
     m->out_head = NULL;
     m->out_tail = NULL;
     int32_t close_req = m->close_requested;
+    if (close_req && intercept) {
+        m->close_requested = 0;
+    }
     pthread_mutex_unlock(&m->out_lock);
 
-    if (close_req) {
+    if (close_req && !intercept) {
         vasa_free_script_list(cur);
         __atomic_store_n(&m->closed, 1, __ATOMIC_RELEASE);
         return 1;
@@ -1277,11 +1830,302 @@ int32_t vasa_mbox_pump_async(void *mbox) {
         free(cur);
         cur = next;
     }
+    if (close_req && intercept) {
+        return 2;
+    }
     return 0;
+}
+
+void *vasa_loop_new(void) {
+    vasa_loop_t *loop = (vasa_loop_t *)calloc(1, sizeof(vasa_loop_t));
+    if (loop == NULL) {
+        return NULL;
+    }
+    if (pthread_mutex_init(&loop->evt_lock, NULL) != 0) {
+        free(loop);
+        return NULL;
+    }
+    loop->evt_lock_init = 1;
+    loop->next_window_id = 1;
+    loop->ref_count = 1;
+    loop->freed = 0;
+    return loop;
+}
+
+static vasa_loop_slot_t *vasa_loop_find_slot(
+    const vasa_loop_t *loop,
+    uint64_t window_id,
+    uint64_t *out_idx
+) {
+    if (loop == NULL || loop->slots == NULL || window_id == 0) {
+        return NULL;
+    }
+    for (uint64_t i = 0; i < loop->slot_count; i++) {
+        if (loop->slots[i].id == window_id) {
+            if (out_idx != NULL) {
+                *out_idx = i;
+            }
+            return &loop->slots[i];
+        }
+    }
+    return NULL;
+}
+
+static void vasa_loop_remove_slot_at(vasa_loop_t *loop, uint64_t idx) {
+    if (loop == NULL || idx >= loop->slot_count) {
+        return;
+    }
+    vasa_mbox_t *m = loop->slots[idx].mbox;
+    uint64_t remaining = loop->slot_count - idx - 1;
+    if (remaining > 0) {
+        memmove(
+            &loop->slots[idx],
+            &loop->slots[idx + 1],
+            (size_t)(remaining * sizeof(vasa_loop_slot_t))
+        );
+    }
+    loop->slot_count--;
+    if (m != NULL) {
+        vasa_loop_t *attached = m->loop;
+        m->loop = NULL;
+        m->loop_window_id = 0;
+        vasa_mbox_shutdown_widgets(m);
+        if (attached != NULL) {
+            vasa_loop_release_internal(attached);
+        }
+        vasa_mbox_release(m);
+    }
+}
+
+void vasa_loop_free(void *loop_ptr) {
+    vasa_loop_t *loop = (vasa_loop_t *)loop_ptr;
+    if (loop == NULL) {
+        return;
+    }
+    int32_t already_freed = __atomic_exchange_n(&loop->freed, 1, __ATOMIC_ACQ_REL);
+    if (already_freed) {
+        return;
+    }
+    while (loop->slot_count > 0) {
+        vasa_loop_remove_slot_at(loop, loop->slot_count - 1);
+    }
+    vasa_loop_release_internal(loop);
+}
+
+uint64_t vasa_loop_attach(void *loop_ptr, void *mbox_ptr) {
+    vasa_loop_t *loop = (vasa_loop_t *)loop_ptr;
+    vasa_mbox_t *m = (vasa_mbox_t *)mbox_ptr;
+    if (loop == NULL || m == NULL || __atomic_load_n(&loop->freed, __ATOMIC_ACQUIRE)
+        || __atomic_load_n(&m->closed, __ATOMIC_ACQUIRE)
+        || __atomic_load_n(&m->released, __ATOMIC_ACQUIRE)
+        || m->loop != NULL) {
+        return 0;
+    }
+    if (loop->slot_count == loop->slot_cap) {
+        uint64_t next_cap = loop->slot_cap == 0 ? 4 : loop->slot_cap * 2;
+        if (next_cap < loop->slot_cap || next_cap > (uint64_t)(SIZE_MAX / sizeof(vasa_loop_slot_t))) {
+            return 0;
+        }
+        vasa_loop_slot_t *next_slots = (vasa_loop_slot_t *)realloc(
+            loop->slots,
+            (size_t)(next_cap * sizeof(vasa_loop_slot_t))
+        );
+        if (next_slots == NULL) {
+            return 0;
+        }
+        loop->slots = next_slots;
+        loop->slot_cap = next_cap;
+    }
+    uint64_t win_id = loop->next_window_id++;
+    if (win_id == 0) {
+        win_id = loop->next_window_id++;
+    }
+    vasa_mbox_retain(m);
+    vasa_loop_retain_internal(loop);
+    m->loop = loop;
+    m->loop_window_id = win_id;
+    loop->slots[loop->slot_count].id = win_id;
+    loop->slots[loop->slot_count].mbox = m;
+    loop->slot_count++;
+    for (vasa_uri_node_t *u = m->uri_head; u != NULL; u = u->next) {
+        vasa_loop_push_evt(loop, win_id, VASA_EVT_URI_REQUEST, 0, 0);
+    }
+    for (vasa_nav_node_t *n = m->nav_head; n != NULL; n = n->next) {
+        vasa_loop_push_evt(loop, win_id, VASA_EVT_NAV_REQUEST, 0, 0);
+    }
+    for (vasa_ipc_node_t *i = m->ipc_head; i != NULL; i = i->next) {
+        vasa_loop_push_evt(loop, win_id, VASA_EVT_IPC, 0, 0);
+    }
+    return win_id;
+}
+
+void *vasa_loop_window_mbox(void *loop_ptr, uint64_t window_id) {
+    vasa_loop_t *loop = (vasa_loop_t *)loop_ptr;
+    if (loop == NULL || __atomic_load_n(&loop->freed, __ATOMIC_ACQUIRE)) {
+        return NULL;
+    }
+    vasa_loop_slot_t *slot = vasa_loop_find_slot(loop, window_id, NULL);
+    if (slot == NULL || slot->mbox == NULL
+        || __atomic_load_n(&slot->mbox->released, __ATOMIC_ACQUIRE)) {
+        return NULL;
+    }
+    return slot->mbox;
+}
+
+int32_t vasa_loop_close_window(void *loop_ptr, uint64_t window_id) {
+    vasa_loop_t *loop = (vasa_loop_t *)loop_ptr;
+    if (loop == NULL || window_id == 0 || __atomic_load_n(&loop->freed, __ATOMIC_ACQUIRE)) {
+        return 0;
+    }
+    uint64_t idx = 0;
+    vasa_loop_slot_t *slot = vasa_loop_find_slot(loop, window_id, &idx);
+    if (slot == NULL) {
+        return 0;
+    }
+    vasa_loop_strip_window_evts(loop, window_id);
+    vasa_loop_remove_slot_at(loop, idx);
+    vasa_loop_push_evt(loop, window_id, VASA_EVT_DESTROYED, 0, 0);
+    return 1;
+}
+
+int32_t vasa_loop_discard_window(void *loop_ptr, uint64_t window_id) {
+    vasa_loop_t *loop = (vasa_loop_t *)loop_ptr;
+    if (loop == NULL || window_id == 0 || __atomic_load_n(&loop->freed, __ATOMIC_ACQUIRE)) {
+        return 0;
+    }
+    uint64_t idx = 0;
+    vasa_loop_slot_t *slot = vasa_loop_find_slot(loop, window_id, &idx);
+    if (slot == NULL) {
+        return 0;
+    }
+    vasa_loop_strip_window_evts(loop, window_id);
+    vasa_loop_remove_slot_at(loop, idx);
+    return 1;
+}
+
+uint64_t vasa_loop_window_count(const void *loop_ptr) {
+    const vasa_loop_t *loop = (const vasa_loop_t *)loop_ptr;
+    if (loop == NULL || __atomic_load_n(&loop->freed, __ATOMIC_ACQUIRE)) {
+        return 0;
+    }
+    uint64_t count = 0;
+    for (uint64_t i = 0; i < loop->slot_count; i++) {
+        vasa_mbox_t *m = loop->slots[i].mbox;
+        if (m != NULL
+            && !__atomic_load_n(&m->closed, __ATOMIC_ACQUIRE)
+            && !__atomic_load_n(&m->released, __ATOMIC_ACQUIRE)) {
+            count++;
+        }
+    }
+    return count;
+}
+
+int32_t vasa_loop_pump_async(void *loop_ptr) {
+    vasa_loop_t *loop = (vasa_loop_t *)loop_ptr;
+    if (loop == NULL || __atomic_load_n(&loop->freed, __ATOMIC_ACQUIRE)) {
+        return 0;
+    }
+    uint64_t i = 0;
+    while (i < loop->slot_count) {
+        vasa_mbox_t *m = loop->slots[i].mbox;
+        uint64_t wid = loop->slots[i].id;
+        if (m == NULL || __atomic_load_n(&m->closed, __ATOMIC_ACQUIRE)
+            || __atomic_load_n(&m->released, __ATOMIC_ACQUIRE)) {
+            i++;
+            continue;
+        }
+        int32_t status = vasa_mbox_pump_async(m);
+        if (status == 2) {
+            vasa_loop_push_evt(loop, wid, VASA_EVT_CLOSE_REQUESTED, 0, 0);
+            i++;
+        } else if (status != 0) {
+            vasa_loop_strip_window_evts(loop, wid);
+            vasa_loop_remove_slot_at(loop, i);
+            vasa_loop_push_evt(loop, wid, VASA_EVT_DESTROYED, 0, 0);
+        } else {
+            i++;
+        }
+    }
+    return loop->slot_count > 0 ? 1 : 0;
+}
+
+int32_t vasa_loop_poll_evt(
+    void *loop_ptr,
+    uint64_t *out_window_id,
+    int32_t *out_kind,
+    int32_t *out_arg0,
+    int32_t *out_arg1
+) {
+    vasa_loop_t *loop = (vasa_loop_t *)loop_ptr;
+    if (loop == NULL || !loop->evt_lock_init || __atomic_load_n(&loop->freed, __ATOMIC_ACQUIRE)) {
+        return 0;
+    }
+    for (;;) {
+        pthread_mutex_lock(&loop->evt_lock);
+        vasa_loop_evt_t *evt = loop->evt_head;
+        if (evt != NULL) {
+            loop->evt_head = evt->next;
+            if (loop->evt_head == NULL) {
+                loop->evt_tail = NULL;
+            }
+        }
+        pthread_mutex_unlock(&loop->evt_lock);
+        if (evt == NULL) {
+            return 0;
+        }
+        uint64_t wid = evt->window_id;
+        int32_t kind = evt->kind;
+        int32_t arg0 = evt->arg0;
+        int32_t arg1 = evt->arg1;
+        free(evt);
+
+        uint64_t idx = 0;
+        vasa_loop_slot_t *slot = vasa_loop_find_slot(loop, wid, &idx);
+        if (kind == VASA_EVT_DESTROYED) {
+            if (slot != NULL) {
+                vasa_loop_remove_slot_at(loop, idx);
+            }
+        } else {
+            if (slot == NULL || slot->mbox == NULL
+                || __atomic_load_n(&slot->mbox->closed, __ATOMIC_ACQUIRE)
+                || __atomic_load_n(&slot->mbox->released, __ATOMIC_ACQUIRE)) {
+                continue;
+            }
+        }
+        if (out_window_id != NULL) {
+            *out_window_id = wid;
+        }
+        if (out_kind != NULL) {
+            *out_kind = kind;
+        }
+        if (out_arg0 != NULL) {
+            *out_arg0 = arg0;
+        }
+        if (out_arg1 != NULL) {
+            *out_arg1 = arg1;
+        }
+        return 1;
+    }
 }
 
 vasa_gcallback_fn vasa_window_destroy_cb(void) {
     return (vasa_gcallback_fn)vasa_on_window_destroy;
+}
+
+vasa_gcallback_fn vasa_delete_event_cb(void) {
+    return (vasa_gcallback_fn)vasa_on_delete_event;
+}
+
+vasa_gcallback_fn vasa_size_allocate_cb(void) {
+    return (vasa_gcallback_fn)vasa_on_size_allocate;
+}
+
+vasa_gcallback_fn vasa_focus_in_cb(void) {
+    return (vasa_gcallback_fn)vasa_on_focus_in_event;
+}
+
+vasa_gcallback_fn vasa_focus_out_cb(void) {
+    return (vasa_gcallback_fn)vasa_on_focus_out_event;
 }
 
 vasa_gcallback_fn vasa_script_message_cb(void) {

@@ -19,6 +19,27 @@ void vasa_mbox_set_signals(
     unsigned long msg_id,
     unsigned long policy_id
 );
+void vasa_mbox_set_window_signals(
+    void *mbox,
+    unsigned long delete_id,
+    unsigned long size_alloc_id,
+    unsigned long focus_in_id,
+    unsigned long focus_out_id
+);
+void vasa_mbox_set_intercept_close(void *mbox, int32_t enabled);
+uint64_t vasa_handle_register(void *mbox);
+void *vasa_handle_mbox(uint64_t handle_id);
+int32_t vasa_handle_closed(uint64_t handle_id);
+void vasa_handle_close(uint64_t handle_id);
+void vasa_mbox_set_title(void *mbox, const char *title);
+void vasa_mbox_set_size(void *mbox, int32_t width, int32_t height);
+void vasa_mbox_set_min_size(void *mbox, int32_t min_width, int32_t min_height);
+void vasa_mbox_set_resizable(void *mbox, int32_t resizable);
+void vasa_mbox_set_decorations(void *mbox, int32_t decorations);
+void vasa_mbox_set_fullscreen(void *mbox, int32_t fullscreen);
+void vasa_mbox_set_visible(void *mbox, int32_t visible);
+void vasa_mbox_focus(void *mbox);
+int32_t vasa_mbox_get_size(const void *mbox, int32_t *out_w, int32_t *out_h);
 int32_t vasa_mbox_set_init_script(
     void *mbox,
     const char *script,
@@ -66,7 +87,27 @@ int32_t vasa_mbox_emit_js_async(void *mbox, const char *script, uint64_t len);
 void vasa_mbox_request_close_async(void *mbox);
 int32_t vasa_mbox_pump_async(void *mbox);
 
+void *vasa_loop_new(void);
+void vasa_loop_free(void *loop);
+uint64_t vasa_loop_attach(void *loop, void *mbox);
+void *vasa_loop_window_mbox(void *loop, uint64_t window_id);
+int32_t vasa_loop_close_window(void *loop, uint64_t window_id);
+int32_t vasa_loop_discard_window(void *loop, uint64_t window_id);
+uint64_t vasa_loop_window_count(const void *loop);
+int32_t vasa_loop_pump_async(void *loop);
+int32_t vasa_loop_poll_evt(
+    void *loop,
+    uint64_t *out_window_id,
+    int32_t *out_kind,
+    int32_t *out_arg0,
+    int32_t *out_arg1
+);
+
 vasa_gcallback_fn vasa_window_destroy_cb(void);
+vasa_gcallback_fn vasa_delete_event_cb(void);
+vasa_gcallback_fn vasa_size_allocate_cb(void);
+vasa_gcallback_fn vasa_focus_in_cb(void);
+vasa_gcallback_fn vasa_focus_out_cb(void);
 vasa_gcallback_fn vasa_script_message_cb(void);
 vasa_uri_scheme_fn vasa_uri_scheme_cb(void);
 vasa_gcallback_fn vasa_load_changed_cb(void);
