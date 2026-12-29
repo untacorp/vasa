@@ -1,0 +1,7 @@
+/// `vasa.core`: pure window config, capability ACLs, JSON IPC protocol, and asset path safety.
+Package {
+    name: "vasa.core"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

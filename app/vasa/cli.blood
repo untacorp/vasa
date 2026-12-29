@@ -1,4 +1,4 @@
-/// CLI entrypoint for `vasa`.
+/// CLI entrypoint for `vasa` (`vasa new`, `vasa doctor`).
 namespace vasa.cli
 
 pub const VERSION: str = "0.1.0"
@@ -7,65 +7,36 @@ pub const VERSION: str = "0.1.0"
 @cli.Command(
     name: "vasa",
     version: "0.1.0",
-    about: "Declarative schema validation, migration diffing, and SQL codegen for Blood",
+    about: "Lightweight Tauri-style WebView desktop app framework for Blood",
 )
 pub struct RootArgs {
-    @cli.Command(positional: true, value_name: "COMMAND", help: "Subcommand: validate | diff | generate")
+    @cli.Command(positional: true, value_name: "COMMAND", help: "Subcommand: new | doctor")
     pub command: str
 }
 
 @derive(cli.Command)
 @cli.Command(
-    name: "vasa validate",
+    name: "vasa new",
     version: "0.1.0",
-    about: "Parse and validate invariants of a .vasa schema file",
+    about: "Scaffold a new Blood + WebView desktop application project",
 )
-pub struct ValidateArgs {
-    @cli.Command(positional: true, value_name: "SCHEMA", help: "Path to the .vasa schema file")
-    pub schema: str
+pub struct NewArgs {
+    @cli.Command(positional: true, value_name: "DIR", help: "Target directory for the new app")
+    pub dir: str
+
+    @cli.Command(long: "name", value_name: "NAME", help: "Blood package name (defaults to directory basename)")
+    pub app_name: Option<str>
 }
 
-@derive(cli.Command)
+@derive(cli.Command, Copy)
 @cli.Command(
-    name: "vasa diff",
+    name: "vasa doctor",
     version: "0.1.0",
-    about: "Compute forward SQL migration diff between two .vasa schema files",
+    about: "Verify Blood toolchain and host OS WebView dependencies",
 )
-pub struct DiffArgs {
-    @cli.Command(positional: true, value_name: "OLD", help: "Previous .vasa schema path")
-    pub old_path: str
-
-    @cli.Command(positional: true, value_name: "NEW", help: "Target .vasa schema path")
-    pub new_path: str
-
-    @cli.Command(long: "dialect", value_name: "DIALECT", default: "sqlite", help: "Target SQL dialect: sqlite or postgres")
-    pub dialect: str = "sqlite"
-}
-
-@derive(cli.Command)
-@cli.Command(
-    name: "vasa generate",
-    version: "0.1.0",
-    about: "Generate Blood pkg/sql models and sql.Migration constant from a .vasa schema",
-)
-pub struct GenerateArgs {
-    @cli.Command(positional: true, value_name: "SCHEMA", help: "Path to the .vasa schema file")
-    pub schema: str
-
-    @cli.Command(short: "n", long: "namespace", value_name: "NS", default: "db.schema", help: "Generated Blood namespace")
-    pub target_namespace: str = "db.schema"
-
-    @cli.Command(long: "dialect", value_name: "DIALECT", default: "sqlite", help: "Target SQL dialect: sqlite or postgres")
-    pub dialect: str = "sqlite"
-
-    @cli.Command(long: "version-num", value_name: "N", default: "1", help: "Migration numeric version")
-    pub migration_version: i64 = 1
-
-    @cli.Command(long: "name", value_name: "NAME", default: "init", help: "Migration descriptive name")
-    pub migration_name: str = "init"
-
-    @cli.Command(short: "o", long: "output", value_name: "FILE", help: "Write generated Blood file to FILE (prints to stdout if omitted)")
-    pub output: Option<str>
+pub struct DoctorArgs {
+    @cli.Command(short: "q", long: "quiet", help: "Exit status only")
+    pub quiet: bool = false
 }
 
 priv fn tail_args(raw: Vec<str>, from: u64) -> Vec<str> {
@@ -74,26 +45,6 @@ priv fn tail_args(raw: Vec<str>, from: u64) -> Vec<str> {
         out.push(raw[i].clone())
     }
     out
-}
-
-priv fn read_schema_file(path: str) -> Option<vasa.schema.Schema> needs { std.sys.Fs, std.sys.Stdio } {
-    let text = std.sys.Fs.read_text(path) catch {
-        std.sys.IoError { kind, .. } => {
-            std.sys.Stdio.eprintln("vasa: failed reading `${path}`: ${kind}")
-            return .None
-        }
-        std.Malformed => {
-            std.sys.Stdio.eprintln("vasa: `${path}` is not valid UTF-8")
-            return .None
-        }
-    }
-    let parsed = vasa.schema.parse_schema_dsl(text) catch {
-        err => {
-            std.sys.Stdio.eprintln("vasa: schema error in `${path}`: ${vasa.schema.Error.describe(err)}")
-            return .None
-        }
-    }
-    .Some(parsed)
 }
 
 priv fn report_cli_usage(u: cli.Usage, footer: str) -> u8 needs { std.sys.Stdio } {
@@ -116,9 +67,65 @@ priv fn report_cli_usage(u: cli.Usage, footer: str) -> u8 needs { std.sys.Stdio 
     u.code
 }
 
-pub fn run_validate(args: ValidateArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    let .Some(s) = read_schema_file(args.schema) else { return 1u8 }
-    std.sys.Stdio.write_out("vasa ok: ${s.models.len()} model(s) validated in ${args.schema}\n") catch {
+priv fn sanitize_pkg_name(raw: str) -> str {
+    let trimmed = std.path.normalize(raw)
+    let parts = trimmed.split("/")
+    let base = if parts.len() > 0 { parts[parts.len() - 1].clone() } else { raw.clone() }
+    let clean = base.replace("-", "_")
+    if clean.is_empty() || clean == "." {
+        "vasa_app"
+    } else {
+        clean
+    }
+}
+
+pub fn run_new(args: NewArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let pkg_name = match args.app_name {
+        .Some(n) => sanitize_pkg_name(n)
+        .None => sanitize_pkg_name(args.dir)
+    }
+    let src_dir = std.path.join(args.dir, "src")
+    let ui_dir = std.path.join(args.dir, "ui")
+    std.sys.Fs.make_dir_all(src_dir) catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("vasa new: failed creating `${path}`: ${kind}")
+            return 1u8
+        }
+    }
+    std.sys.Fs.make_dir_all(ui_dir) catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("vasa new: failed creating `${path}`: ${kind}")
+            return 1u8
+        }
+    }
+
+    let manifest = "Package {\n    name: \"${pkg_name}\"\n    version: \"0.1.0\"\n    toolchain: \"0.0.25\"\n    src: \"src\"\n    entry: \"${pkg_name}.main\"\n    caps: [.Fs, .Stdio]\n    deps: [\n        Dep { name: \"vasa.core\", source: .Git { url: \"https://github.com/untacorp/vasa\", branch: \"main\", path: \"pkg/core\" }, caps: [] }\n        Dep { name: \"vasa.webkit\", source: .Git { url: \"https://github.com/untacorp/vasa\", branch: \"main\", path: \"pkg/webkit\" }, caps: [], allow_ffi: true }\n    ]\n}\n"
+    let html = "<!doctype html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"utf-8\">\n  <title>${pkg_name}</title>\n  <style>\n    body { font-family: system-ui, sans-serif; margin: 2rem; background: #121216; color: #f4f4f6; }\n    button { padding: 0.6rem 1.2rem; font-size: 1rem; border-radius: 6px; border: 0; background: #e11d48; color: white; cursor: pointer; }\n  </style>\n</head>\n<body>\n  <h1>${pkg_name}</h1>\n  <p id=\"status\">Ready</p>\n  <button id=\"ping\">Invoke Blood</button>\n  <script>\n    document.getElementById('ping').addEventListener('click', async function() {\n      const res = await window.vasa.invoke('greet', 'Blood');\n      document.getElementById('status').textContent = res;\n    });\n  </script>\n</body>\n</html>\n"
+    let main_src = "namespace ${pkg_name}\n\npub fn main() -> u8 {\n    let config = vasa.core.WindowConfig { title: \"${pkg_name}\", width: 960, height: 640 }\n    let policy = vasa.core.CapabilityPolicy { allow_all: false, allowed_cmds: [\"greet\"] }\n    provide {\n        vasa.webkit.BridgeSys,\n        vasa.webkit.cabi.WebKitSys,\n        vasa.webkit.WebViewHost.GtkWebKit,\n        std.mem.Arena,\n        std.sys.SystemFs,\n        std.sys.SystemStdio,\n    } {\n        let html = std.sys.Fs.read_text(\"ui/index.html\") catch {\n            std.sys.IoError { .. } | std.Malformed => \"<h1>Missing ui/index.html</h1>\"\n        }\n        vasa.webkit.run_app(config, .Html(html), policy) { cmd, payload =>\n            if cmd == \"greet\" { .Ok(\"Hello from Blood ($${payload})!\") } else { .Err(\"unknown: $${cmd}\") }\n        } catch {\n            err => {\n                std.sys.Stdio.eprintln(vasa.core.Error.describe(err))\n                return 1u8\n            }\n        }\n    }\n    0u8\n}\n"
+
+    let pkg_path = std.path.join(args.dir, "package.blood")
+    let html_path = std.path.join(ui_dir, "index.html")
+    let main_path = std.path.join(src_dir, "main.blood")
+    std.sys.write_text(pkg_path, manifest) catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("vasa new: failed writing `${path}`: ${kind}")
+            return 1u8
+        }
+    }
+    std.sys.write_text(html_path, html) catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("vasa new: failed writing `${path}`: ${kind}")
+            return 1u8
+        }
+    }
+    std.sys.write_text(main_path, main_src) catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("vasa new: failed writing `${path}`: ${kind}")
+            return 1u8
+        }
+    }
+
+    std.sys.Stdio.write_out("vasa: created project `${pkg_name}` in ${args.dir}\n") catch {
         std.sys.IoError { kind, .. } => {
             std.sys.Stdio.eprintln("vasa: failed writing stdout: ${kind}")
             return 1u8
@@ -127,106 +134,69 @@ pub fn run_validate(args: ValidateArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio 
     0u8
 }
 
-pub fn run_diff(args: DiffArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    let dialect = vasa.schema.Dialect.parse(args.dialect) catch {
-        err => {
-            std.sys.Stdio.eprintln("vasa: ${vasa.schema.Error.describe(err)}")
-            return 2u8
-        }
+priv fn run_probe(program: str, move args: Vec<str>) -> (bool, str) needs { std.sys.Process } {
+    let c = std.sys.Command {
+        program: program.clone(),
+        args,
+        cwd: "",
+        stdout: .Capture,
+        stderr: .Capture,
+        timeout_ns: 0u64,
     }
-    let .Some(old_s) = read_schema_file(args.old_path) else { return 1u8 }
-    let .Some(new_s) = read_schema_file(args.new_path) else { return 1u8 }
-    let plan = vasa.diff.diff_schemas(old_s, new_s, dialect) catch {
-        err => {
-            std.sys.Stdio.eprintln("vasa: ${vasa.schema.Error.describe(err)}")
-            return 1u8
-        }
+    let out = std.sys.Process.run(c) catch {
+        std.sys.IoError { kind, .. } => return (false, "${kind}")
+        std.sys.Nonzero { output } => return (false, "exit ${output.status}")
     }
-    for w in plan.warnings {
-        std.sys.Stdio.eprintln("vasa warning (${w.target}): ${w.message}")
-    }
-    std.sys.Stdio.write_out("${plan.sql}\n") catch {
-        std.sys.IoError { kind, .. } => {
-            std.sys.Stdio.eprintln("vasa: failed writing stdout: ${kind}")
-            return 1u8
-        }
-    }
-    0u8
+    let txt = out.stdout.trim()
+    (true, txt)
 }
 
-pub fn run_generate(args: GenerateArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    let dialect = vasa.schema.Dialect.parse(args.dialect) catch {
-        err => {
-            std.sys.Stdio.eprintln("vasa: ${vasa.schema.Error.describe(err)}")
-            return 2u8
-        }
-    }
-    let .Some(s) = read_schema_file(args.schema) else { return 1u8 }
-    let code = vasa.codegen.generate_blood_schema(s, vasa.codegen.EmitOptions {
-        target_namespace: args.target_namespace.clone(),
-        dialect,
-        migration_version: args.migration_version,
-        migration_name: args.migration_name.clone(),
-    }) catch {
-        err => {
-            std.sys.Stdio.eprintln("vasa: ${vasa.schema.Error.describe(err)}")
-            return 1u8
-        }
-    }
-    match args.output {
-        .Some(out_path) => std.sys.write_text(out_path, code) catch {
-            std.sys.IoError { kind, path } => {
-                std.sys.Stdio.eprintln("vasa: failed writing `${path}`: ${kind}")
-                return 1u8
-            }
-        }
-        .None => std.sys.Stdio.write_out(code) catch {
+pub fn run_doctor(args: DoctorArgs) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+    let (blood_ok, blood_ver) = run_probe("blood", move ["--version"])
+    let (wk_ok, wk_ver) = run_probe("pkg-config", move ["--modversion", "webkit2gtk-4.1"])
+    let (gtk_ok, gtk_ver) = run_probe("pkg-config", move ["--modversion", "gtk+-3.0"])
+    if !args.quiet {
+        let msg = "vasa doctor:\n  blood:         ${if blood_ok { blood_ver } else { "MISSING" }}\n  webkit2gtk-4.1:${if wk_ok { " ${wk_ver}" } else { " MISSING" }}\n  gtk+-3.0:      ${if gtk_ok { " ${gtk_ver}" } else { " MISSING" }}\n"
+        std.sys.Stdio.write_out(msg) catch {
             std.sys.IoError { kind, .. } => {
                 std.sys.Stdio.eprintln("vasa: failed writing stdout: ${kind}")
                 return 1u8
             }
         }
     }
-    0u8
+    if blood_ok && wk_ok && gtk_ok { 0u8 } else { 1u8 }
 }
 
 pub fn main() -> u8 {
     provide {
         std.sys.SystemEnv,
         std.sys.SystemFs,
+        std.sys.SystemProcess,
         std.sys.SystemStdio,
     } {
         let raw_args = std.os.args()
-        if raw_args.len() > 0 && raw_args[0] == "validate" {
+        if raw_args.len() > 0 && raw_args[0] == "new" {
             let parsed = try {
-                cli.parse_versioned<ValidateArgs>("vasa validate", VERSION, tail_args(raw_args, 1))?
+                cli.parse_versioned<NewArgs>("vasa new", VERSION, tail_args(raw_args, 1))?
             } catch {
                 u => return report_cli_usage(u, "")
             }
-            return run_validate(parsed)
+            return run_new(parsed)
         }
-        if raw_args.len() > 0 && raw_args[0] == "diff" {
+        if raw_args.len() > 0 && raw_args[0] == "doctor" {
             let parsed = try {
-                cli.parse_versioned<DiffArgs>("vasa diff", VERSION, tail_args(raw_args, 1))?
+                cli.parse_versioned<DoctorArgs>("vasa doctor", VERSION, tail_args(raw_args, 1))?
             } catch {
                 u => return report_cli_usage(u, "")
             }
-            return run_diff(parsed)
-        }
-        if raw_args.len() > 0 && raw_args[0] == "generate" {
-            let parsed = try {
-                cli.parse_versioned<GenerateArgs>("vasa generate", VERSION, tail_args(raw_args, 1))?
-            } catch {
-                u => return report_cli_usage(u, "")
-            }
-            return run_generate(parsed)
+            return run_doctor(parsed)
         }
         let parsed = try {
             cli.parse_versioned<RootArgs>("vasa", VERSION, raw_args)?
         } catch {
             u => return report_cli_usage(
                 u,
-                "Subcommands:\n  validate <SCHEMA>               Validate a .vasa schema file\n  diff <OLD> <NEW> [OPTIONS]      Compute SQL migration diff\n  generate <SCHEMA> [OPTIONS]     Emit Blood pkg/sql models and migration\n",
+                "Subcommands:\n  new <DIR> [--name PKG]     Scaffold a new Blood WebView desktop app\n  doctor [-q]                Check Blood and WebKitGTK/GTK3 host dependencies\n",
             )
         }
         std.sys.Stdio.eprintln("vasa: unknown subcommand `${parsed.command}` (try `vasa --help`)")

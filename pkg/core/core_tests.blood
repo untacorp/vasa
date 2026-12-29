@@ -1,0 +1,86 @@
+namespace vasa.core
+
+test "window config validates dimensions and invariants" {
+    let ok_cfg = WindowConfig { title: "Demo", width: 800, height: 600, min_width: .Some(400) }
+    ok_cfg.validate() catch {
+        err => assert Error.describe(err) == ""
+    }
+
+    let bad_empty = WindowConfig { title: "   ", width: 800, height: 600 }
+    let rejected_title = try {
+        bad_empty.validate()?
+        false
+    } catch {
+        Error.Config { .. } => true
+        Error.PermissionDenied { .. } | Error.IpcDecode { .. } | Error.InvalidPath { .. } | Error.Platform { .. } => false
+    }
+    assert rejected_title
+
+    let bad_min = WindowConfig { title: "Tiny", width: 300, height: 200, min_width: .Some(500) }
+    let rejected_min = try {
+        bad_min.validate()?
+        false
+    } catch {
+        Error.Config { .. } => true
+        Error.PermissionDenied { .. } | Error.IpcDecode { .. } | Error.InvalidPath { .. } | Error.Platform { .. } => false
+    }
+    assert rejected_min
+}
+
+test "capability policy and JSON IPC dispatch enforce ACL and escape payloads" {
+    let policy = CapabilityPolicy { allow_all: false, allowed_cmds: ["greet", "fs:read_*"] }
+    assert policy.allows("greet")
+    assert policy.allows("fs:read_text")
+    assert !policy.allows("fs:write_file")
+    assert !policy.allows("shell:exec")
+
+    let denied_js = dispatch_ipc_json(
+        "{\"id\":7,\"cmd\":\"shell:exec\",\"payload\":\"whoami\"}",
+        policy,
+    ) { _cmd, _payload => .Ok("ran") }
+    assert denied_js.contains("\"id\":7")
+    assert denied_js.contains("\"ok\":false")
+    assert denied_js.contains("capability denied")
+
+    let ok_js = dispatch_ipc_json(
+        "{\"id\":8,\"cmd\":\"greet\",\"payload\":\"Vasa\"}",
+        policy,
+    ) { _cmd, p => .Ok("Hello \"${p}\" \\ line") }
+    assert ok_js.starts_with("window.__vasa && window.__vasa._resolve(")
+    assert ok_js.contains("\"id\":8")
+    assert ok_js.contains("\"ok\":true")
+    assert ok_js.contains("\\\"Vasa\\\"")
+
+    let boot = init_script()
+    assert boot.contains("window.webkit.messageHandlers.__vasa.postMessage")
+}
+
+test "asset path sanitizer rejects traversal and resolves MIME types" {
+    let idx = sanitize_asset_path("/") catch {
+        err => {
+            assert Error.describe(err) == ""
+            ""
+        }
+    }
+    assert idx == "index.html"
+
+    let app_js = sanitize_asset_path("/assets/app.js?v=2") catch {
+        err => {
+            assert Error.describe(err) == ""
+            ""
+        }
+    }
+    assert app_js == "assets/app.js"
+    assert mime_for_path(app_js) == "text/javascript; charset=utf-8"
+
+    for bad in ["../etc/passwd", "/a/../b.html", "a\\b.js", "/%2e%2e/secret.txt", "/a//b.css"] {
+        let rejected = try {
+            let _ = sanitize_asset_path(bad)?
+            false
+        } catch {
+            Error.InvalidPath { .. } => true
+            Error.Config { .. } | Error.PermissionDenied { .. } | Error.IpcDecode { .. } | Error.Platform { .. } => false
+        }
+        assert rejected
+    }
+}

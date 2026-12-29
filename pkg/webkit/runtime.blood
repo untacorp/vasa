@@ -1,0 +1,227 @@
+/// Cross-driver WebView host service (`Fake` headless & live `GtkWebKit` backend)
+/// running `vasa` desktop apps with zero `std.Unsafe` in Blood code.
+namespace vasa.webkit
+
+pub service WebViewHost {
+    fn open(config: vasa.core.WindowConfig) -> Option<std.ffi.MutPtr<()>> fails { vasa.core.Error }
+    fn load(session: Option<std.ffi.MutPtr<()>>, content: vasa.core.ContentSource) fails { vasa.core.Error }
+    fn eval_js(session: Option<std.ffi.MutPtr<()>>, script: str) fails { vasa.core.Error }
+    fn next_ipc(session: Option<std.ffi.MutPtr<()>>) -> Option<str> fails { vasa.core.Error }
+    fn close(session: Option<std.ffi.MutPtr<()>>)
+}
+
+pub struct FakeHostState {
+    pub opened_titles: Vec<str> = []
+    pub loaded_sources: Vec<str> = []
+    pub evaled_scripts: Vec<str> = []
+    pub incoming_ipc: Vec<str> = []
+    pub closed: bool = false
+}
+
+pub layer WebViewHost.Fake(state: std.sync.Shared<std.sync.Mutex<FakeHostState>>): WebViewHost {
+    fn open(config: vasa.core.WindowConfig) -> Option<std.ffi.MutPtr<()>> fails { vasa.core.Error } {
+        config.validate()?
+        state.with_mutex { mut st =>
+            st.opened_titles.push(config.title.clone())
+        }
+        .None
+    }
+
+    fn load(_session: Option<std.ffi.MutPtr<()>>, content: vasa.core.ContentSource) fails { vasa.core.Error } {
+        let label = match content {
+            .Html(h) => "html:${h}"
+            .Uri(u) => "uri:${u}"
+        }
+        state.with_mutex { mut st =>
+            st.loaded_sources.push(label)
+        }
+    }
+
+    fn eval_js(_session: Option<std.ffi.MutPtr<()>>, script: str) fails { vasa.core.Error } {
+        state.with_mutex { mut st =>
+            st.evaled_scripts.push(script.clone())
+        }
+    }
+
+    fn next_ipc(_session: Option<std.ffi.MutPtr<()>>) -> Option<str> fails { vasa.core.Error } {
+        state.with_mutex { mut st =>
+            if st.incoming_ipc.len() == 0 {
+                return .None
+            }
+            let first = st.incoming_ipc[0].clone()
+            let rest: Vec<str> = []
+            for i in 1..st.incoming_ipc.len() {
+                rest.push(st.incoming_ipc[i].clone())
+            }
+            st.incoming_ipc = rest
+            .Some(first)
+        }
+    }
+
+    fn close(_session: Option<std.ffi.MutPtr<()>>) {
+        state.with_mutex { mut st =>
+            st.closed = true
+        }
+    }
+}
+
+priv fn to_cstr(s: str) -> std.ffi.CStr needs { std.mem.Arena } fails { vasa.core.Error } {
+    std.ffi.CStr.from_str(s) catch {
+        std.Malformed => fail .Platform { message: "string contains embedded NUL byte" }
+    }
+}
+
+pub layer WebViewHost.GtkWebKit: WebViewHost needs { vasa.webkit.cabi.BridgeSys, vasa.webkit.cabi.WebKitSys, std.mem.Arena } {
+    fn open(config: vasa.core.WindowConfig) -> Option<std.ffi.MutPtr<()>> fails { vasa.core.Error } {
+        config.validate()?
+        if vasa.webkit.cabi.WebKitSys.gtk_init_check(.None, .None) == 0 {
+            fail .Platform { message: "GTK initialization failed (is a display server running?)" }
+        }
+        let .Some(win) = vasa.webkit.cabi.WebKitSys.gtk_window_new(vasa.webkit.cabi.GTK_WINDOW_TOPLEVEL) else {
+            fail .Platform { message: "gtk_window_new returned NULL" }
+        }
+        let title_cs = to_cstr(config.title)?
+        vasa.webkit.cabi.WebKitSys.gtk_window_set_title(.Some(win), .Some(title_cs))
+        vasa.webkit.cabi.WebKitSys.gtk_window_set_default_size(.Some(win), config.width, config.height)
+        vasa.webkit.cabi.WebKitSys.gtk_window_set_resizable(.Some(win), if config.resizable { 1 } else { 0 })
+        vasa.webkit.cabi.WebKitSys.gtk_window_set_decorated(.Some(win), if config.decorations { 1 } else { 0 })
+        if config.fullscreen {
+            vasa.webkit.cabi.WebKitSys.gtk_window_fullscreen(.Some(win))
+        }
+
+        let .Some(mgr) = vasa.webkit.cabi.WebKitSys.webkit_user_content_manager_new() else {
+            vasa.webkit.cabi.WebKitSys.gtk_widget_destroy(.Some(win))
+            fail .Platform { message: "webkit_user_content_manager_new returned NULL" }
+        }
+        if vasa.webkit.cabi.WebKitSys.webkit_user_content_manager_register_script_message_handler(.Some(mgr), .Some(c"__vasa")) == 0 {
+            vasa.webkit.cabi.WebKitSys.gtk_widget_destroy(.Some(win))
+            fail .Platform { message: "failed registering `__vasa` script message handler" }
+        }
+        let boot_cs = to_cstr(vasa.core.init_script())?
+        let .Some(boot_script) = vasa.webkit.cabi.WebKitSys.webkit_user_script_new(
+            .Some(boot_cs),
+            vasa.webkit.cabi.WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES,
+            vasa.webkit.cabi.WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START,
+            .None,
+            .None,
+        ) else {
+            vasa.webkit.cabi.WebKitSys.gtk_widget_destroy(.Some(win))
+            fail .Platform { message: "webkit_user_script_new returned NULL" }
+        }
+        vasa.webkit.cabi.WebKitSys.webkit_user_content_manager_add_script(.Some(mgr), .Some(boot_script))
+        vasa.webkit.cabi.WebKitSys.webkit_user_script_unref(.Some(boot_script))
+
+        let .Some(wv) = vasa.webkit.cabi.WebKitSys.webkit_web_view_new_with_user_content_manager(.Some(mgr)) else {
+            vasa.webkit.cabi.WebKitSys.gtk_widget_destroy(.Some(win))
+            fail .Platform { message: "webkit_web_view_new_with_user_content_manager returned NULL" }
+        }
+
+        if vasa.webkit.cabi.WebKitSys.webkit_web_view_get_settings(.Some(wv)) is .Some(settings) {
+            if config.devtools {
+                vasa.webkit.cabi.WebKitSys.webkit_settings_set_enable_developer_extras(.Some(settings), 1)
+            }
+            if config.user_agent is .Some(ua) {
+                let ua_cs = to_cstr(ua)?
+                vasa.webkit.cabi.WebKitSys.webkit_settings_set_user_agent(.Some(settings), .Some(ua_cs))
+            }
+        }
+
+        vasa.webkit.cabi.WebKitSys.gtk_container_add(.Some(win), .Some(wv))
+
+        let .Some(mbox) = vasa.webkit.cabi.BridgeSys.vasa_mbox_new(.Some(win), .Some(wv)) else {
+            vasa.webkit.cabi.WebKitSys.gtk_widget_destroy(.Some(win))
+            fail .Platform { message: "failed allocating IPC mailbox" }
+        }
+        let _ = vasa.webkit.cabi.WebKitSys.g_signal_connect_data(
+            .Some(win),
+            .Some(c"destroy"),
+            vasa.webkit.cabi.BridgeSys.vasa_window_destroy_cb(),
+            .Some(mbox),
+            .None,
+            vasa.webkit.cabi.G_CONNECT_DEFAULT,
+        )
+        let _ = vasa.webkit.cabi.WebKitSys.g_signal_connect_data(
+            .Some(mgr),
+            .Some(c"script-message-received::__vasa"),
+            vasa.webkit.cabi.BridgeSys.vasa_script_message_cb(),
+            .Some(mbox),
+            .None,
+            vasa.webkit.cabi.G_CONNECT_DEFAULT,
+        )
+
+        vasa.webkit.cabi.WebKitSys.gtk_widget_show_all(.Some(win))
+        .Some(mbox)
+    }
+
+    fn load(session: Option<std.ffi.MutPtr<()>>, content: vasa.core.ContentSource) fails { vasa.core.Error } {
+        let wv = vasa.webkit.cabi.BridgeSys.vasa_mbox_webview(session)
+        if wv is .None {
+            fail .Platform { message: "invalid WebView session handle" }
+        }
+        match content {
+            .Html(html) => {
+                let cs = to_cstr(html)?
+                vasa.webkit.cabi.WebKitSys.webkit_web_view_load_html(wv, .Some(cs), .Some(c"vasa://localhost/"))
+            }
+            .Uri(uri) => {
+                let cs = to_cstr(uri)?
+                vasa.webkit.cabi.WebKitSys.webkit_web_view_load_uri(wv, .Some(cs))
+            }
+        }
+    }
+
+    fn eval_js(session: Option<std.ffi.MutPtr<()>>, script: str) fails { vasa.core.Error } {
+        let wv = vasa.webkit.cabi.BridgeSys.vasa_mbox_webview(session)
+        if wv is .None {
+            return
+        }
+        let cs = to_cstr(script)?
+        let len = std.ffi.CLong.from_i64(script.len().to_i64())
+        vasa.webkit.cabi.WebKitSys.webkit_web_view_evaluate_javascript(wv, .Some(cs), len, .None, .None, .None, .None, .None)
+    }
+
+    fn next_ipc(session: Option<std.ffi.MutPtr<()>>) -> Option<str> fails { vasa.core.Error } {
+        let ro = session.map { move p => std.ffi.Ptr.as_const(p) }
+        loop {
+            let pending_len = vasa.webkit.cabi.BridgeSys.vasa_mbox_peek_len(ro)
+            if pending_len >= 0 {
+                let cap = pending_len.to_u64()
+                let buf = Vec.filled<u8>(cap, 0u8)
+                let written = vasa.webkit.cabi.BridgeSys.vasa_mbox_pop_into(session, mut buf, cap)
+                if written >= 0 {
+                    let s = std.text.from_utf8(buf.slice(0u64, written.to_u64())) catch {
+                        std.Malformed => fail .IpcDecode { message: "non-UTF8 message received from WebView" }
+                    }
+                    return .Some(s)
+                }
+            }
+            if vasa.webkit.cabi.BridgeSys.vasa_mbox_closed(ro) != 0 {
+                return .None
+            }
+            let _ = vasa.webkit.cabi.WebKitSys.gtk_main_iteration_do(1)
+        }
+    }
+
+    fn close(session: Option<std.ffi.MutPtr<()>>) {
+        vasa.webkit.cabi.BridgeSys.vasa_mbox_free(session)
+    }
+}
+
+/// Opens a `vasa` desktop WebView window, serves `content`, and dispatches frontend
+/// `window.vasa.invoke(...)` calls through `policy` and `handler` until closed.
+pub fn run_app(
+    config: vasa.core.WindowConfig,
+    content: vasa.core.ContentSource,
+    policy: vasa.core.CapabilityPolicy,
+    handler: (str, str) -> Result<str, str> from { handler },
+) needs { WebViewHost } fails { vasa.core.Error } {
+    let sess = WebViewHost.open(config)?
+    defer WebViewHost.close(sess)
+    WebViewHost.load(sess, content)?
+    while WebViewHost.next_ipc(sess)? is .Some(raw_json) {
+        let reply_js = vasa.core.dispatch_ipc_json(raw_json, policy, handler)
+        if !reply_js.is_empty() {
+            WebViewHost.eval_js(sess, reply_js)?
+        }
+    }
+}

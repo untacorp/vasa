@@ -1,0 +1,141 @@
+/// C-ABI FFI surface for GTK 3, WebKit2GTK 4.1, GLib, and `vasa`'s `bridge.c` mailbox,
+/// audited via `blood-bindgen check --strict`.
+namespace vasa.webkit.cabi
+
+@repr(transparent)
+@derive(Copy, Eq, Hash, Show)
+pub struct GtkWindowType {
+    pub raw: u32
+}
+
+pub const GTK_WINDOW_TOPLEVEL: GtkWindowType = GtkWindowType { raw: 0 }
+
+@repr(transparent)
+@derive(Copy, Eq, Hash, Show)
+pub struct GConnectFlags {
+    pub raw: u32
+}
+
+pub const G_CONNECT_DEFAULT: GConnectFlags = GConnectFlags { raw: 0 }
+
+@repr(transparent)
+@derive(Copy, Eq, Hash, Show)
+pub struct WebKitUserContentInjectedFrames {
+    pub raw: u32
+}
+
+pub const WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES: WebKitUserContentInjectedFrames = WebKitUserContentInjectedFrames { raw: 0 }
+
+@repr(transparent)
+@derive(Copy, Eq, Hash, Show)
+pub struct WebKitUserScriptInjectionTime {
+    pub raw: u32
+}
+
+pub const WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START: WebKitUserScriptInjectionTime = WebKitUserScriptInjectionTime { raw: 0 }
+
+pub extern service BridgeSys {
+    fn vasa_mbox_new(
+        window: Option<std.ffi.MutPtr<()>>,
+        webview: Option<std.ffi.MutPtr<()>>,
+    ) -> Option<std.ffi.MutPtr<()>> = "vasa_mbox_new"
+    fn vasa_mbox_free(mbox: Option<std.ffi.MutPtr<()>>) = "vasa_mbox_free"
+    fn vasa_mbox_window(mbox: Option<std.ffi.MutPtr<()>>) -> Option<std.ffi.MutPtr<()>> = "vasa_mbox_window"
+    fn vasa_mbox_webview(mbox: Option<std.ffi.MutPtr<()>>) -> Option<std.ffi.MutPtr<()>> = "vasa_mbox_webview"
+    fn vasa_mbox_closed(mbox: Option<std.ffi.Ptr<()>>) -> i32 = "vasa_mbox_closed"
+    fn vasa_mbox_peek_len(mbox: Option<std.ffi.Ptr<()>>) -> i32 = "vasa_mbox_peek_len"
+    fn vasa_mbox_pop_into(
+        mbox: Option<std.ffi.MutPtr<()>>,
+        @ptr mut out: [u8],
+        cap: u64,
+    ) -> i32 = "vasa_mbox_pop_into"
+    fn vasa_window_destroy_cb() -> Option<std.ffi.CFn<fn()>> = "vasa_window_destroy_cb"
+    fn vasa_script_message_cb() -> Option<std.ffi.CFn<fn()>> = "vasa_script_message_cb"
+}
+
+pub extern service WebKitSys {
+    fn gtk_init_check(
+        argc: Option<std.ffi.MutPtr<i32>>,
+        argv: Option<std.ffi.MutPtr<u64>>,
+    ) -> i32 = "gtk_init_check"
+    fn gtk_main_iteration_do(blocking: i32) -> i32 = "gtk_main_iteration_do"
+    fn gtk_window_new(kind: GtkWindowType) -> Option<std.ffi.MutPtr<()>> = "gtk_window_new"
+    fn gtk_window_set_title(
+        window: Option<std.ffi.MutPtr<()>>,
+        title: Option<std.ffi.CStr>,
+    ) = "gtk_window_set_title"
+    fn gtk_window_set_default_size(
+        window: Option<std.ffi.MutPtr<()>>,
+        width: i32,
+        height: i32,
+    ) = "gtk_window_set_default_size"
+    fn gtk_window_set_resizable(window: Option<std.ffi.MutPtr<()>>, resizable: i32) = "gtk_window_set_resizable"
+    fn gtk_window_set_decorated(window: Option<std.ffi.MutPtr<()>>, setting: i32) = "gtk_window_set_decorated"
+    fn gtk_window_fullscreen(window: Option<std.ffi.MutPtr<()>>) = "gtk_window_fullscreen"
+    fn gtk_window_unfullscreen(window: Option<std.ffi.MutPtr<()>>) = "gtk_window_unfullscreen"
+    fn gtk_container_add(
+        container: Option<std.ffi.MutPtr<()>>,
+        widget: Option<std.ffi.MutPtr<()>>,
+    ) = "gtk_container_add"
+    fn gtk_widget_show_all(widget: Option<std.ffi.MutPtr<()>>) = "gtk_widget_show_all"
+    fn gtk_widget_destroy(widget: Option<std.ffi.MutPtr<()>>) = "gtk_widget_destroy"
+
+    fn g_signal_connect_data(
+        instance: Option<std.ffi.MutPtr<()>>,
+        detailed_signal: Option<std.ffi.CStr>,
+        c_handler: Option<std.ffi.CFn<fn()>>,
+        data: Option<std.ffi.MutPtr<()>>,
+        destroy_data: Option<std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, Option<std.ffi.MutPtr<()>>)>>,
+        connect_flags: GConnectFlags,
+    ) -> std.ffi.CULong = "g_signal_connect_data"
+
+    fn webkit_user_content_manager_new() -> Option<std.ffi.MutPtr<()>> = "webkit_user_content_manager_new"
+    fn webkit_user_content_manager_register_script_message_handler(
+        manager: Option<std.ffi.MutPtr<()>>,
+        name: Option<std.ffi.CStr>,
+    ) -> i32 = "webkit_user_content_manager_register_script_message_handler"
+    fn webkit_user_content_manager_add_script(
+        manager: Option<std.ffi.MutPtr<()>>,
+        script: Option<std.ffi.MutPtr<()>>,
+    ) = "webkit_user_content_manager_add_script"
+    fn webkit_user_script_new(
+        source: Option<std.ffi.CStr>,
+        injected_frames: WebKitUserContentInjectedFrames,
+        injection_time: WebKitUserScriptInjectionTime,
+        allow_list: Option<std.ffi.Ptr<std.ffi.Ptr<i8>>>,
+        block_list: Option<std.ffi.Ptr<std.ffi.Ptr<i8>>>,
+    ) -> Option<std.ffi.MutPtr<()>> = "webkit_user_script_new"
+    fn webkit_user_script_unref(user_script: Option<std.ffi.MutPtr<()>>) = "webkit_user_script_unref"
+
+    fn webkit_web_view_new_with_user_content_manager(
+        user_content_manager: Option<std.ffi.MutPtr<()>>,
+    ) -> Option<std.ffi.MutPtr<()>> = "webkit_web_view_new_with_user_content_manager"
+    fn webkit_web_view_load_html(
+        web_view: Option<std.ffi.MutPtr<()>>,
+        content: Option<std.ffi.CStr>,
+        base_uri: Option<std.ffi.CStr>,
+    ) = "webkit_web_view_load_html"
+    fn webkit_web_view_load_uri(
+        web_view: Option<std.ffi.MutPtr<()>>,
+        uri: Option<std.ffi.CStr>,
+    ) = "webkit_web_view_load_uri"
+    fn webkit_web_view_get_settings(web_view: Option<std.ffi.MutPtr<()>>) -> Option<std.ffi.MutPtr<()>> = "webkit_web_view_get_settings"
+    fn webkit_settings_set_enable_developer_extras(
+        settings: Option<std.ffi.MutPtr<()>>,
+        enabled: i32,
+    ) = "webkit_settings_set_enable_developer_extras"
+    fn webkit_settings_set_user_agent(
+        settings: Option<std.ffi.MutPtr<()>>,
+        user_agent: Option<std.ffi.CStr>,
+    ) = "webkit_settings_set_user_agent"
+    fn webkit_web_view_evaluate_javascript(
+        web_view: Option<std.ffi.MutPtr<()>>,
+        script: Option<std.ffi.CStr>,
+        length: std.ffi.CLong,
+        world_name: Option<std.ffi.CStr>,
+        source_uri: Option<std.ffi.CStr>,
+        cancellable: Option<std.ffi.MutPtr<()>>,
+        callback: Option<std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, Option<std.ffi.MutPtr<()>>, Option<std.ffi.MutPtr<()>>)>>,
+        user_data: Option<std.ffi.MutPtr<()>>,
+    ) = "webkit_web_view_evaluate_javascript"
+}

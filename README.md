@@ -1,50 +1,27 @@
 # `vasa`
 
-**Pure Blood (`v0.0.25`)** declarative schema toolkit, deterministic SQL migration diff engine, and type-safe Blood code generator built on top of Blood's standard [`pkg/sql`](https://github.com/anomalyco/blood) (`sql`, `sql.sqlite`, `sql.pg`).
+Lightweight **Tauri-style WebView desktop app framework** for **Blood (`v0.0.25`)**, pairing native OS WebViews with a capability-checked Blood backend and C ABI bindings verified by [`untacorp/blood-bindgen`](https://github.com/untacorp/blood-bindgen).
 
 > [!NOTE]
-> `vasa` is in early active development (`v0.1.0-dev`). Rather than re-implementing SQLite or PostgreSQL wire drivers, `vasa` complements Blood's built-in `pkg/sql` runtime by automating schema validation, SQL migration diffs, and `@derive(sql.Row, sql.Table, sql.Patch)` code generation.
+> `vasa` is in early active development (`v0.1.0-dev`). Linux support uses GTK 3 + WebKit2GTK 4.1 (`webkit2gtk-4.1`); macOS (`WKWebView`) and Windows (`WebView2`) backends are planned behind the same `vasa.core` + `WebViewHost` service boundary.
 
-## Why `vasa`?
+## Architecture
 
-Blood `v0.0.25` already includes fast native database drivers (`bsqlite` and `pg`), query predicates (`sql.eq`, `sql.load_many`), and checksum-verified `sql.Migration` execution — while leaving schema lifecycle tooling to application code:
+Instead of bundling a separate browser engine like Electron, `vasa` attaches Blood logic directly to the host OS WebView:
 
-- **Declarative schema IR & validation (`pkg/schema`, `caps: []`):** Models, primary keys, foreign keys with referential actions (`CASCADE`, `RESTRICT`, `SET NULL`), unique constraints, and indexes, validated before emitting SQL or Blood code.
-- **Migration diff engine (`pkg/diff`, `caps: []`):** Computes deterministic forward SQL DDL diffs (`Sqlite` & `Postgres`) between schema revisions and flags destructive or non-null-without-default changes cleanly.
-- **Type-safe Blood codegen (`pkg/codegen`, `caps: []`):** Emits `@derive(sql.Row, sql.Table, sql.Patch)` model structs, column/relation metadata, and `sql.Migration` constants compatible with Blood `pkg/sql`.
-- **CLI (`app/vasa`):** Pure-Blood CLI (`validate`, `diff`, `generate`) with capability-isolated pure core libraries.
+- [`pkg/core`](pkg/core/package.blood) (`vasa.core`, `caps: []`): Pure window configuration (`WindowConfig`), capability ACLs (`CapabilityPolicy`, glob command allowlists), `@derive(std.Json)` IPC request/response wire types (`InvokeRequest`, `InvokeResponse`), safe JS runtime bridge (`init_script`), asset path traversal sanitizer (`sanitize_asset_path`), and MIME resolver.
+- [`pkg/webkit`](pkg/webkit/package.blood) (`vasa.webkit`): Isolated GTK 3 + WebKit2GTK 4.1 FFI boundary (`sys.blood`, audited against `/usr/include/webkitgtk-4.1/webkit2/webkit2.h` via `blood-bindgen check --strict`) and Blood `WebViewHost` service with both `WebViewHost.Fake` (headless unit testing without X11/Wayland) and `WebViewHost.GtkWebKit` (native desktop window + WebView IPC loop).
+- [`app/vasa`](app/vasa/package.blood) (`vasa`, entry `vasa.cli.main`): Project CLI (`vasa new`, `vasa doctor`).
+- [`examples/hello_vasa`](examples/hello_vasa/README.md): Complete runnable desktop app with an interactive HTML/CSS/JS UI invoking Blood commands via `window.vasa.invoke(...)`.
 
-## Workspace Architecture
+See [`docs/architecture.md`](docs/architecture.md) for IPC protocol details, memory/FFI ownership rules, and security invariants.
 
-```text
-vasa/
-├── pkg/schema/    # Pure (caps: []) schema IR, invariants, and .vasa DSL parser
-├── pkg/diff/      # Pure (caps: []) schema diff planner, safety diagnostics, SQL DDL renderer
-├── pkg/codegen/   # Pure (caps: []) Blood @derive(sql.*) + sql.Migration code generator
-└── app/vasa/      # CLI entrypoint (`vasa.cli.main`) orchestrating filesystem & stdio
-```
+## Prerequisites
 
-See [`docs/architecture.md`](docs/architecture.md) for invariants and planned milestones.
-
-## Schema DSL Example
-
-```vasa
-model User @table("users") {
-    id: i64 @pk
-    email: str @unique
-    display_name: str?
-}
-
-model Post @table("posts") {
-    id: i64 @pk
-    author_id: i64 @fk(User.id, on_delete: cascade)
-    title: str
-}
-```
+- **Blood toolchain:** `0.0.25` (pinned in [`workspace.blood`](workspace.blood)) and `clang`
+- **Linux WebView libraries:** `webkit2gtk-4.1` and `gtk+-3.0` (Ubuntu/Debian: `libwebkit2gtk-4.1-dev libgtk-3-dev`)
 
 ## Build & Verify
-
-Requires Blood **`0.0.25`** (pinned in [`workspace.blood`](workspace.blood)) and `clang`:
 
 ```sh
 blood check
@@ -54,13 +31,51 @@ blood build vasa.cli.main -o ./vasa
 ./vasa --version
 ```
 
-### Quick CLI Usage
+Check host WebView dependencies or scaffold a new app:
 
 ```sh
-./vasa validate schema.vasa
-./vasa diff old.vasa new.vasa --dialect sqlite
-./vasa generate schema.vasa --version 1 --name init -o src/db_schema.blood
+./vasa doctor
+./vasa new my-desktop-app
 ```
+
+Run the included desktop app example (requires X11/Wayland display):
+
+```sh
+blood run hello_vasa.main
+```
+
+## Minimal Example
+
+```blood
+namespace app
+
+pub fn main() -> u8 {
+    let config = vasa.core.WindowConfig { title: "Hello Vasa", width: 900, height: 600 }
+    let policy = vasa.core.CapabilityPolicy { allow_all: false, allowed_cmds: ["greet"] }
+    let html = "<h1>Hello from WebKitGTK</h1><script>window.vasa.invoke('greet', 'Blood').then(console.log)</script>"
+
+    provide {
+        vasa.webkit.cabi.BridgeSys,
+        vasa.webkit.cabi.WebKitSys,
+        vasa.webkit.WebViewHost.GtkWebKit,
+        std.mem.Arena,
+    } {
+        vasa.webkit.run_app(config, .Html(html), policy) { cmd, payload =>
+            if cmd == "greet" { .Ok("Hello, ${payload}!") } else { .Err("unknown") }
+        } catch {
+            err => {
+                dbg(vasa.core.Error.describe(err))
+                return 1u8
+            }
+        }
+    }
+    0u8
+}
+```
+
+## Related Projects
+
+- [`untacorp/blood-bindgen`](https://github.com/untacorp/blood-bindgen) — Pure Blood C-to-Blood FFI generator and strict ABI auditor used to verify `pkg/webkit/sys.blood`.
 
 ## License
 

@@ -1,7 +1,0 @@
-/// `vasa.schema`: pure declarative database schema IR, invariants, and `.vasa` DSL parser.
-Package {
-    name: "vasa.schema"
-    version: "0.1.0"
-    src: "."
-    caps: []
-}
