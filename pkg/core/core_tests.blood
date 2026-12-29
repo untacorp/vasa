@@ -57,7 +57,8 @@ test "capability policy and JSON IPC dispatch enforce ACL and escape payloads" {
     assert no_origin_denied.contains("\"ok\":false") && no_origin_denied.contains("origin denied")
 
     let boot = init_script_with_token("secret123")
-    assert boot.contains("window.webkit.messageHandlers.__vasa.postMessage")
+    assert boot.contains("window.webkit.messageHandlers.__vasa")
+    assert boot.contains("postMessage.bind(msgHandler)")
     assert boot.contains("secret123")
     assert boot.contains("try {")
 
@@ -306,4 +307,53 @@ test "@derive(Command) and CommandRouter handle zero-arg, str, unit, JSON, and f
         policy,
     ) { cmd, payload => router.dispatch(cmd, payload) }
     assert inner_json_err_js.contains("\"ok\":false") && inner_json_err_js.contains("expected")
+}
+
+test "navigation policy helpers and event emission renderers validate URIs and escape payloads" {
+    assert is_safe_external_uri("https://example.com/docs?q=1")
+    assert is_safe_external_uri("mailto:hello@example.com?subject=hi")
+    assert !is_safe_external_uri(" https://example.com")
+    assert !is_safe_external_uri("https://example.com\n")
+    assert !is_safe_external_uri("https:///etc/passwd")
+    assert !is_safe_external_uri("https://user@evil.com/")
+    assert !is_safe_external_uri("mailto://")
+    assert !is_safe_external_uri("mailto:?")
+    assert !is_safe_external_uri("mailto:@example.com")
+    assert !is_safe_external_uri("mailto:user@")
+    assert !is_safe_external_uri("file:///etc/passwd")
+    assert !is_safe_external_uri("javascript:alert(1)")
+    assert !is_safe_external_uri("vasa://localhost/index.html")
+    assert !is_safe_external_uri("https://localhost:99999/")
+    assert !is_safe_external_uri("https://evil.example/\nbad")
+
+    let local_req = NavigationRequest { uri: "vasa://localhost/settings.html", kind: .Navigation }
+    let ext_req = NavigationRequest { uri: "https://blood.dev/docs", kind: .NewWindow }
+    let file_req = NavigationRequest { uri: "file:///etc/passwd", kind: .Navigation }
+    assert open_external_navigation(local_req) is .Allow
+    assert open_external_navigation(ext_req) is .OpenExternal
+    assert open_external_navigation(file_req) is .Deny
+    assert strict_app_only_navigation(local_req) is .Allow
+    assert strict_app_only_navigation(ext_req) is .Deny
+
+    let emit_str = render_emit_script("tick", "line1\n</script>")
+    assert emit_str.starts_with("window.__vasa && window.__vasa._emit(")
+    assert emit_str.contains("\"tick\"") && !emit_str.contains("\n") && emit_str.contains("\\n")
+
+    let emit_json = render_emit_json_script("progress", "{\"pct\":42}")?
+    assert emit_json.contains("JSON.parse(") && emit_json.contains("\"progress\"")
+
+    for bad_payload in ["{bad}", "{\"pct\":42} trailing"] {
+        let bad_emit = try {
+            let _ = render_emit_json_script("progress", bad_payload)?
+            false
+        } catch {
+            Error.IpcDecode { .. } => true
+            Error.Config { .. } | Error.PermissionDenied { .. } | Error.InvalidPath { .. } | Error.Platform { .. } => false
+        }
+        assert bad_emit
+    }
+
+    let boot = init_script_with_token("tok")
+    assert boot.contains("'use strict'") && boot.contains("nativePost") && boot.contains("jsonStringify")
+    assert boot.contains("once: function") && boot.contains("unlisten()")
 }

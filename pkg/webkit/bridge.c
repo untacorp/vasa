@@ -1,6 +1,7 @@
 #include "bridge.h"
 
 #include <limits.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -9,6 +10,16 @@ extern void *webkit_javascript_result_get_js_value(void *js_result);
 extern int32_t jsc_value_is_string(void *value);
 extern char *jsc_value_to_string(void *value);
 extern const char *webkit_web_view_get_uri(void *web_view);
+extern void *webkit_user_script_new(
+    const char *source,
+    int32_t injected_frames,
+    int32_t injection_time,
+    const char *const *allow_list,
+    const char *const *block_list
+);
+extern void webkit_user_script_unref(void *user_script);
+extern void webkit_user_content_manager_add_script(void *manager, void *script);
+extern void webkit_user_content_manager_remove_all_scripts(void *manager);
 extern void webkit_web_view_evaluate_javascript(
     void *web_view,
     const char *script,
@@ -46,7 +57,19 @@ extern void *g_error_new_literal(uint32_t domain, int32_t code, const char *mess
 extern void g_error_free(void *error);
 extern int32_t g_signal_handler_is_connected(void *instance, unsigned long handler_id);
 extern void g_signal_handler_disconnect(void *instance, unsigned long handler_id);
+extern void g_main_context_wakeup(void *context);
 extern void gtk_widget_destroy(void *widget);
+extern int32_t gtk_show_uri_on_window(
+    void *parent,
+    const char *uri,
+    uint32_t timestamp,
+    void *error
+);
+extern void *webkit_navigation_policy_decision_get_navigation_action(void *decision);
+extern void *webkit_navigation_action_get_request(void *navigation);
+extern const char *webkit_uri_request_get_uri(void *request);
+extern void webkit_policy_decision_use(void *decision);
+extern void webkit_policy_decision_ignore(void *decision);
 
 typedef struct vasa_ipc_node {
     struct vasa_ipc_node *next;
@@ -61,6 +84,13 @@ typedef struct vasa_uri_node {
     char *uri;
 } vasa_uri_node_t;
 
+typedef struct vasa_nav_node {
+    struct vasa_nav_node *next;
+    void *decision;
+    char *uri;
+    int32_t kind;
+} vasa_nav_node_t;
+
 typedef struct vasa_script_node {
     struct vasa_script_node *next;
     char *script;
@@ -73,8 +103,14 @@ typedef struct {
     vasa_ipc_node_t *ipc_tail;
     vasa_uri_node_t *uri_head;
     vasa_uri_node_t *uri_tail;
+    vasa_nav_node_t *nav_head;
+    vasa_nav_node_t *nav_tail;
     vasa_script_node_t *script_head;
     vasa_script_node_t *script_tail;
+    vasa_script_node_t *out_head;
+    vasa_script_node_t *out_tail;
+    pthread_mutex_t out_lock;
+    int32_t out_lock_init;
     void *window;
     void *vbox;
     void *webview;
@@ -84,10 +120,13 @@ typedef struct {
     unsigned long load_sig_id;
     unsigned long fail_sig_id;
     unsigned long msg_sig_id;
+    unsigned long policy_sig_id;
     uint64_t nav_id;
     int32_t ref_count;
     int32_t closed;
     int32_t released;
+    int32_t close_requested;
+    int32_t intercept_nav;
     int32_t load_committed;
     int32_t load_failed;
     int32_t has_ever_committed;
@@ -152,10 +191,8 @@ static void vasa_clear_ipc(vasa_mbox_t *m) {
     }
 }
 
-static void vasa_clear_scripts(vasa_mbox_t *m) {
-    vasa_script_node_t *sc = m->script_head;
-    m->script_head = NULL;
-    m->script_tail = NULL;
+static void vasa_free_script_list(vasa_script_node_t *head) {
+    vasa_script_node_t *sc = head;
     while (sc != NULL) {
         vasa_script_node_t *next = sc->next;
         if (sc->script != NULL) {
@@ -163,6 +200,31 @@ static void vasa_clear_scripts(vasa_mbox_t *m) {
         }
         free(sc);
         sc = next;
+    }
+}
+
+static void vasa_clear_scripts(vasa_mbox_t *m) {
+    vasa_script_node_t *sc = m->script_head;
+    m->script_head = NULL;
+    m->script_tail = NULL;
+    vasa_free_script_list(sc);
+}
+
+static void vasa_clear_navs(vasa_mbox_t *m) {
+    vasa_nav_node_t *nv = m->nav_head;
+    m->nav_head = NULL;
+    m->nav_tail = NULL;
+    while (nv != NULL) {
+        vasa_nav_node_t *next = nv->next;
+        if (nv->decision != NULL) {
+            webkit_policy_decision_ignore(nv->decision);
+            g_object_unref(nv->decision);
+        }
+        if (nv->uri != NULL) {
+            g_free(nv->uri);
+        }
+        free(nv);
+        nv = next;
     }
 }
 
@@ -199,15 +261,31 @@ static void vasa_mbox_release(vasa_mbox_t *m) {
     if (m == NULL) {
         return;
     }
-    if (m->ref_count > 0) {
-        m->ref_count--;
-    }
-    if (m->ref_count > 0) {
+    int32_t remaining = __atomic_sub_fetch(&m->ref_count, 1, __ATOMIC_ACQ_REL);
+    if (remaining > 0) {
         return;
     }
     vasa_clear_ipc(m);
     vasa_clear_uris(m);
+    vasa_clear_navs(m);
     vasa_clear_scripts(m);
+    if (m->out_lock_init) {
+        pthread_mutex_lock(&m->out_lock);
+        vasa_script_node_t *out_nodes = m->out_head;
+        m->out_head = NULL;
+        m->out_tail = NULL;
+        pthread_mutex_unlock(&m->out_lock);
+        vasa_free_script_list(out_nodes);
+    }
+    if (m->out_head != NULL) {
+        vasa_free_script_list(m->out_head);
+        m->out_head = NULL;
+        m->out_tail = NULL;
+    }
+    if (m->out_lock_init) {
+        pthread_mutex_destroy(&m->out_lock);
+        m->out_lock_init = 0;
+    }
     free(m);
 }
 
@@ -220,8 +298,48 @@ static void vasa_mbox_closure_notify(void *data, void *closure) {
     vasa_mbox_release((vasa_mbox_t *)data);
 }
 
+static size_t vasa_bounded_strlen(const char *s, size_t max_len) {
+    size_t n = 0;
+    while (n < max_len && s[n] != '\0') {
+        n++;
+    }
+    return n;
+}
+
+static char vasa_ascii_lower_char(unsigned char c) {
+    if (c >= 'A' && c <= 'Z') {
+        return (char)(c + ('a' - 'A'));
+    }
+    return (char)c;
+}
+
+static int32_t vasa_ascii_starts_with_ci(const char *s, const char *lower_prefix, size_t prefix_len) {
+    for (size_t i = 0; i < prefix_len; i++) {
+        if (s[i] == '\0' || vasa_ascii_lower_char((unsigned char)s[i]) != lower_prefix[i]) {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int32_t vasa_valid_port(const char *port, size_t len) {
+    if (len == 0 || len > 5) {
+        return 0;
+    }
+    uint32_t val = 0;
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)port[i];
+        if (c < '0' || c > '9') {
+            return 0;
+        }
+        val = val * 10u + (uint32_t)(c - '0');
+    }
+    return val >= 1u && val <= 65535u;
+}
+
 static void vasa_flush_scripts(vasa_mbox_t *m) {
-    if (m == NULL || m->closed || m->released || m->webview == NULL) {
+    if (m == NULL || __atomic_load_n(&m->closed, __ATOMIC_ACQUIRE)
+        || __atomic_load_n(&m->released, __ATOMIC_ACQUIRE) || m->webview == NULL) {
         return;
     }
     vasa_script_node_t *cur = m->script_head;
@@ -253,7 +371,7 @@ static void vasa_on_window_destroy(void *widget, void *data) {
     (void)widget;
     vasa_mbox_t *m = (vasa_mbox_t *)data;
     if (m != NULL) {
-        m->closed = 1;
+        __atomic_store_n(&m->closed, 1, __ATOMIC_RELEASE);
         m->window = NULL;
         m->vbox = NULL;
         m->webview = NULL;
@@ -262,13 +380,156 @@ static void vasa_on_window_destroy(void *widget, void *data) {
         m->load_sig_id = 0;
         m->fail_sig_id = 0;
         m->msg_sig_id = 0;
+        m->policy_sig_id = 0;
     }
+}
+
+static int32_t vasa_is_safe_external_uri_c(const char *uri) {
+    if (uri == NULL || uri[0] == '\0') {
+        return 0;
+    }
+    size_t len = strlen(uri);
+    for (size_t i = 0; i < len; i++) {
+        unsigned char c = (unsigned char)uri[i];
+        if (c <= ' ' || c >= 0x7f) {
+            return 0;
+        }
+    }
+    size_t auth_offset = 0;
+    if (vasa_ascii_starts_with_ci(uri, "http://", 7)) {
+        auth_offset = 7;
+    } else if (vasa_ascii_starts_with_ci(uri, "https://", 8)) {
+        auth_offset = 8;
+    } else if (vasa_ascii_starts_with_ci(uri, "mailto:", 7)) {
+        const char *rest = uri + 7;
+        size_t rlen = len - 7;
+        if (rlen == 0 || rest[0] == '/' || rest[0] == '?') {
+            return 0;
+        }
+        size_t recip_len = rlen;
+        for (size_t i = 0; i < rlen; i++) {
+            if (rest[i] == '?') {
+                recip_len = i;
+                break;
+            }
+        }
+        for (size_t i = 0; i < recip_len; i++) {
+            if (rest[i] == '@') {
+                return (i > 0 && i + 1 < recip_len) ? 1 : 0;
+            }
+        }
+        return 0;
+    } else {
+        return 0;
+    }
+
+    const char *auth = uri + auth_offset;
+    size_t rem = len - auth_offset;
+    size_t auth_len = rem;
+    for (size_t i = 0; i < rem; i++) {
+        char ch = auth[i];
+        if (ch == '/' || ch == '?' || ch == '#') {
+            auth_len = i;
+            break;
+        }
+    }
+    if (auth_len == 0) {
+        return 0;
+    }
+    for (size_t i = 0; i < auth_len; i++) {
+        char ch = auth[i];
+        if (ch == '@' || ch == '\\' || ch == '%') {
+            return 0;
+        }
+    }
+    if (auth[0] == '[') {
+        size_t bracket = auth_len;
+        for (size_t i = 1; i < auth_len; i++) {
+            if (auth[i] == ']') {
+                bracket = i;
+                break;
+            }
+        }
+        if (bracket == auth_len || bracket <= 1) {
+            return 0;
+        }
+        if (bracket + 1 == auth_len) {
+            return 1;
+        }
+        if (auth[bracket + 1] != ':') {
+            return 0;
+        }
+        return vasa_valid_port(auth + bracket + 2, auth_len - (bracket + 2));
+    }
+    for (size_t i = 0; i < auth_len; i++) {
+        if (auth[i] == ':') {
+            if (i == 0) {
+                return 0;
+            }
+            return vasa_valid_port(auth + i + 1, auth_len - (i + 1));
+        }
+    }
+    return 1;
+}
+
+static int32_t vasa_on_decide_policy(
+    void *webview,
+    void *decision,
+    int32_t policy_type,
+    void *data
+) {
+    (void)webview;
+    vasa_mbox_t *m = (vasa_mbox_t *)data;
+    if (m == NULL || __atomic_load_n(&m->closed, __ATOMIC_ACQUIRE)
+        || __atomic_load_n(&m->released, __ATOMIC_ACQUIRE)
+        || !m->intercept_nav || decision == NULL) {
+        return 0;
+    }
+    // 0 == NAVIGATION_ACTION, 1 == NEW_WINDOW_ACTION; ignore RESPONSE (2).
+    if (policy_type != 0 && policy_type != 1) {
+        return 0;
+    }
+    void *action = webkit_navigation_policy_decision_get_navigation_action(decision);
+    if (action == NULL) {
+        return 0;
+    }
+    void *req = webkit_navigation_action_get_request(action);
+    if (req == NULL) {
+        return 0;
+    }
+    const char *raw_uri = webkit_uri_request_get_uri(req);
+    if (raw_uri == NULL) {
+        return 0;
+    }
+    char *uri_copy = g_strdup(raw_uri);
+    vasa_nav_node_t *node = (vasa_nav_node_t *)calloc(1, sizeof(vasa_nav_node_t));
+    if (uri_copy == NULL || node == NULL) {
+        if (uri_copy != NULL) {
+            g_free(uri_copy);
+        }
+        if (node != NULL) {
+            free(node);
+        }
+        return 0;
+    }
+    node->next = NULL;
+    node->decision = g_object_ref(decision);
+    node->uri = uri_copy;
+    node->kind = policy_type;
+    if (m->nav_tail != NULL) {
+        m->nav_tail->next = node;
+    } else {
+        m->nav_head = node;
+    }
+    m->nav_tail = node;
+    return 1;
 }
 
 static void vasa_on_load_changed(void *webview, int32_t load_event, void *data) {
     (void)webview;
     vasa_mbox_t *m = (vasa_mbox_t *)data;
-    if (m == NULL || m->closed || m->released) {
+    if (m == NULL || __atomic_load_n(&m->closed, __ATOMIC_ACQUIRE)
+        || __atomic_load_n(&m->released, __ATOMIC_ACQUIRE)) {
         return;
     }
     if (load_event == 0) {
@@ -314,7 +575,8 @@ static int32_t vasa_on_load_failed(
 static void vasa_on_script_message(void *manager, void *js_result, void *data) {
     (void)manager;
     vasa_mbox_t *m = (vasa_mbox_t *)data;
-    if (m == NULL || m->closed || m->released || js_result == NULL) {
+    if (m == NULL || __atomic_load_n(&m->closed, __ATOMIC_ACQUIRE)
+        || __atomic_load_n(&m->released, __ATOMIC_ACQUIRE) || js_result == NULL) {
         return;
     }
     void *val = webkit_javascript_result_get_js_value(js_result);
@@ -366,7 +628,8 @@ static void vasa_on_uri_scheme(void *request, void *data) {
         return;
     }
     const char *raw_uri = webkit_uri_scheme_request_get_uri(request);
-    if (m == NULL || m->closed || m->released || raw_uri == NULL) {
+    if (m == NULL || __atomic_load_n(&m->closed, __ATOMIC_ACQUIRE)
+        || __atomic_load_n(&m->released, __ATOMIC_ACQUIRE) || raw_uri == NULL) {
         vasa_finish_uri_error(request, 1, "unavailable");
         return;
     }
@@ -402,6 +665,11 @@ void *vasa_mbox_new(void *window, void *vbox, void *webview, void *web_context, 
         free(m);
         return NULL;
     }
+    if (pthread_mutex_init(&m->out_lock, NULL) != 0) {
+        free(m);
+        return NULL;
+    }
+    m->out_lock_init = 1;
     m->window = window;
     m->vbox = vbox;
     m->webview = webview;
@@ -411,6 +679,8 @@ void *vasa_mbox_new(void *window, void *vbox, void *webview, void *web_context, 
     m->ref_count = 1;
     m->closed = 0;
     m->released = 0;
+    m->close_requested = 0;
+    m->intercept_nav = 0;
     m->load_committed = 0;
     m->load_failed = 0;
     m->has_ever_committed = 0;
@@ -419,9 +689,101 @@ void *vasa_mbox_new(void *window, void *vbox, void *webview, void *web_context, 
 
 void vasa_mbox_retain(void *mbox) {
     vasa_mbox_t *m = (vasa_mbox_t *)mbox;
-    if (m != NULL && !m->released && m->ref_count < INT32_MAX) {
-        m->ref_count++;
+    if (m == NULL) {
+        return;
     }
+    int32_t cur = __atomic_load_n(&m->ref_count, __ATOMIC_RELAXED);
+    while (cur > 0 && cur < INT32_MAX) {
+        if (__atomic_compare_exchange_n(&m->ref_count, &cur, cur + 1, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {
+            return;
+        }
+    }
+}
+
+void vasa_mbox_release_ref(void *mbox) {
+    vasa_mbox_release((vasa_mbox_t *)mbox);
+}
+
+int32_t vasa_mbox_set_init_script(
+    void *mbox,
+    const char *script,
+    const char *allow_patterns_nl
+) {
+    vasa_mbox_t *m = (vasa_mbox_t *)mbox;
+    if (m == NULL || __atomic_load_n(&m->closed, __ATOMIC_ACQUIRE)
+        || __atomic_load_n(&m->released, __ATOMIC_ACQUIRE) || m->ucm == NULL || script == NULL) {
+        return 0;
+    }
+    char **allow_vec = NULL;
+    char *pat_buf = NULL;
+    size_t count = 0;
+    if (allow_patterns_nl != NULL) {
+        size_t plen = strlen(allow_patterns_nl);
+        pat_buf = (char *)malloc(plen + 1);
+        if (pat_buf == NULL) {
+            return 0;
+        }
+        memcpy(pat_buf, allow_patterns_nl, plen + 1);
+        size_t cap = 4;
+        allow_vec = (char **)calloc(cap, sizeof(char *));
+        if (allow_vec == NULL) {
+            free(pat_buf);
+            return 0;
+        }
+        char *cur = pat_buf;
+        while (*cur != '\0') {
+            char *nl = strchr(cur, '\n');
+            if (nl != NULL) {
+                *nl = '\0';
+            }
+            if (cur[0] != '\0') {
+                if (count + 2 > cap) {
+                    size_t next_cap = cap * 2;
+                    char **grown = (char **)realloc(allow_vec, next_cap * sizeof(char *));
+                    if (grown == NULL) {
+                        free(allow_vec);
+                        free(pat_buf);
+                        return 0;
+                    }
+                    allow_vec = grown;
+                    cap = next_cap;
+                }
+                allow_vec[count++] = cur;
+            }
+            if (nl == NULL) {
+                break;
+            }
+            cur = nl + 1;
+        }
+        allow_vec[count] = NULL;
+        if (count == 0) {
+            webkit_user_content_manager_remove_all_scripts(m->ucm);
+            free(allow_vec);
+            free(pat_buf);
+            return 1;
+        }
+    }
+    // WEBKIT_USER_CONTENT_INJECT_TOP_FRAME == 1, WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START == 0.
+    void *us = webkit_user_script_new(
+        script,
+        1,
+        0,
+        (const char *const *)allow_vec,
+        NULL
+    );
+    if (allow_vec != NULL) {
+        free(allow_vec);
+    }
+    if (pat_buf != NULL) {
+        free(pat_buf);
+    }
+    if (us == NULL) {
+        return 0;
+    }
+    webkit_user_content_manager_remove_all_scripts(m->ucm);
+    webkit_user_content_manager_add_script(m->ucm, us);
+    webkit_user_script_unref(us);
+    return 1;
 }
 
 void vasa_mbox_set_signals(
@@ -429,7 +791,8 @@ void vasa_mbox_set_signals(
     unsigned long destroy_id,
     unsigned long load_id,
     unsigned long fail_id,
-    unsigned long msg_id
+    unsigned long msg_id,
+    unsigned long policy_id
 ) {
     vasa_mbox_t *m = (vasa_mbox_t *)mbox;
     if (m == NULL) {
@@ -439,6 +802,14 @@ void vasa_mbox_set_signals(
     m->load_sig_id = load_id;
     m->fail_sig_id = fail_id;
     m->msg_sig_id = msg_id;
+    m->policy_sig_id = policy_id;
+}
+
+void vasa_mbox_set_nav_intercept(void *mbox, int32_t enabled) {
+    vasa_mbox_t *m = (vasa_mbox_t *)mbox;
+    if (m != NULL) {
+        m->intercept_nav = enabled != 0 ? 1 : 0;
+    }
 }
 
 static void vasa_disconnect_if_connected(void *instance, unsigned long *sig_id) {
@@ -453,18 +824,31 @@ static void vasa_disconnect_if_connected(void *instance, unsigned long *sig_id) 
 
 void vasa_mbox_free(void *mbox) {
     vasa_mbox_t *m = (vasa_mbox_t *)mbox;
-    if (m == NULL || m->released) {
+    if (m == NULL) {
         return;
     }
-    m->released = 1;
-    m->closed = 1;
+    int32_t already_released = __atomic_exchange_n(&m->released, 1, __ATOMIC_ACQ_REL);
+    if (already_released) {
+        return;
+    }
+    __atomic_store_n(&m->closed, 1, __ATOMIC_RELEASE);
 
     vasa_clear_ipc(m);
     vasa_clear_uris(m);
+    vasa_clear_navs(m);
     vasa_clear_scripts(m);
+    if (m->out_lock_init) {
+        pthread_mutex_lock(&m->out_lock);
+        vasa_script_node_t *out_nodes = m->out_head;
+        m->out_head = NULL;
+        m->out_tail = NULL;
+        pthread_mutex_unlock(&m->out_lock);
+        vasa_free_script_list(out_nodes);
+    }
 
     if (m->window != NULL) {
         vasa_disconnect_if_connected(m->ucm, &m->msg_sig_id);
+        vasa_disconnect_if_connected(m->webview, &m->policy_sig_id);
         vasa_disconnect_if_connected(m->webview, &m->load_sig_id);
         vasa_disconnect_if_connected(m->webview, &m->fail_sig_id);
         vasa_disconnect_if_connected(m->window, &m->destroy_sig_id);
@@ -493,7 +877,8 @@ int32_t vasa_mbox_copy_token(const void *mbox, uint8_t *out, uint64_t cap) {
 
 void *vasa_mbox_webview(void *mbox) {
     vasa_mbox_t *m = (vasa_mbox_t *)mbox;
-    if (m == NULL || m->closed || m->released) {
+    if (m == NULL || __atomic_load_n(&m->closed, __ATOMIC_ACQUIRE)
+        || __atomic_load_n(&m->released, __ATOMIC_ACQUIRE)) {
         return NULL;
     }
     return m->webview;
@@ -501,12 +886,13 @@ void *vasa_mbox_webview(void *mbox) {
 
 int32_t vasa_mbox_closed(const void *mbox) {
     const vasa_mbox_t *m = (const vasa_mbox_t *)mbox;
-    return m != NULL ? m->closed : 1;
+    return m != NULL ? __atomic_load_n(&m->closed, __ATOMIC_ACQUIRE) : 1;
 }
 
 int32_t vasa_mbox_current_uri_len(const void *mbox) {
     const vasa_mbox_t *m = (const vasa_mbox_t *)mbox;
-    if (m == NULL || m->closed || m->released || m->webview == NULL) {
+    if (m == NULL || __atomic_load_n(&m->closed, __ATOMIC_ACQUIRE)
+        || __atomic_load_n(&m->released, __ATOMIC_ACQUIRE) || m->webview == NULL) {
         return 0;
     }
     const char *uri = webkit_web_view_get_uri(m->webview);
@@ -515,7 +901,8 @@ int32_t vasa_mbox_current_uri_len(const void *mbox) {
 
 int32_t vasa_mbox_copy_current_uri(const void *mbox, uint8_t *out, uint64_t cap) {
     const vasa_mbox_t *m = (const vasa_mbox_t *)mbox;
-    if (m == NULL || m->closed || m->released || m->webview == NULL) {
+    if (m == NULL || __atomic_load_n(&m->closed, __ATOMIC_ACQUIRE)
+        || __atomic_load_n(&m->released, __ATOMIC_ACQUIRE) || m->webview == NULL) {
         return 0;
     }
     const char *uri = webkit_web_view_get_uri(m->webview);
@@ -687,12 +1074,14 @@ void vasa_mbox_eval_js_for_nav(
     uint64_t len
 ) {
     vasa_mbox_t *m = (vasa_mbox_t *)mbox;
-    if (m == NULL || m->closed || m->released || m->webview == NULL || script == NULL) {
+    if (m == NULL || __atomic_load_n(&m->closed, __ATOMIC_ACQUIRE)
+        || __atomic_load_n(&m->released, __ATOMIC_ACQUIRE) || m->webview == NULL || script == NULL) {
         return;
     }
     if (len > (uint64_t)INT32_MAX) {
         return;
     }
+    len = (uint64_t)vasa_bounded_strlen(script, (size_t)len);
     if (expected_nav_id != 0 && m->nav_id != expected_nav_id) {
         return;
     }
@@ -740,8 +1129,155 @@ void vasa_mbox_eval_js_for_nav(
     m->script_tail = node;
 }
 
+int32_t vasa_mbox_peek_nav_len(const void *mbox) {
+    const vasa_mbox_t *m = (const vasa_mbox_t *)mbox;
+    if (m == NULL || m->nav_head == NULL) {
+        return -1;
+    }
+    return vasa_str_len_clamped(m->nav_head->uri);
+}
+
+int32_t vasa_mbox_peek_nav_kind(const void *mbox) {
+    const vasa_mbox_t *m = (const vasa_mbox_t *)mbox;
+    if (m == NULL || m->nav_head == NULL) {
+        return -1;
+    }
+    return m->nav_head->kind;
+}
+
+int32_t vasa_mbox_peek_nav_into(const void *mbox, uint8_t *out, uint64_t cap) {
+    const vasa_mbox_t *m = (const vasa_mbox_t *)mbox;
+    if (m == NULL || m->nav_head == NULL) {
+        return -1;
+    }
+    return vasa_copy_str_into(m->nav_head->uri, out, cap);
+}
+
+void vasa_mbox_resolve_nav(void *mbox, int32_t decision_code) {
+    vasa_mbox_t *m = (vasa_mbox_t *)mbox;
+    if (m == NULL || m->nav_head == NULL) {
+        return;
+    }
+    vasa_nav_node_t *node = m->nav_head;
+    m->nav_head = node->next;
+    if (m->nav_head == NULL) {
+        m->nav_tail = NULL;
+    }
+    if (node->decision != NULL) {
+        if (decision_code == 0) {
+            webkit_policy_decision_use(node->decision);
+        } else {
+            if (decision_code == 2 && m->window != NULL && node->uri != NULL
+                && vasa_is_safe_external_uri_c(node->uri)) {
+                (void)gtk_show_uri_on_window(m->window, node->uri, 0u, NULL);
+            }
+            webkit_policy_decision_ignore(node->decision);
+        }
+        g_object_unref(node->decision);
+    }
+    if (node->uri != NULL) {
+        g_free(node->uri);
+    }
+    free(node);
+}
+
 void vasa_mbox_eval_js(void *mbox, const char *script, uint64_t len) {
     vasa_mbox_eval_js_for_nav(mbox, 0, script, len);
+}
+
+int32_t vasa_mbox_emit_js_async(void *mbox, const char *script, uint64_t len) {
+    vasa_mbox_t *m = (vasa_mbox_t *)mbox;
+    if (m == NULL || !m->out_lock_init || script == NULL || len > (uint64_t)INT32_MAX) {
+        return 0;
+    }
+    if (__atomic_load_n(&m->closed, __ATOMIC_ACQUIRE)
+        || __atomic_load_n(&m->released, __ATOMIC_ACQUIRE)) {
+        return 0;
+    }
+    len = (uint64_t)vasa_bounded_strlen(script, (size_t)len);
+    char *copy = (char *)malloc((size_t)len + 1);
+    vasa_script_node_t *node = (vasa_script_node_t *)calloc(1, sizeof(vasa_script_node_t));
+    if (copy == NULL || node == NULL) {
+        if (copy != NULL) {
+            free(copy);
+        }
+        if (node != NULL) {
+            free(node);
+        }
+        return 0;
+    }
+    if (len > 0) {
+        memcpy(copy, script, (size_t)len);
+    }
+    copy[len] = '\0';
+    node->next = NULL;
+    node->script = copy;
+    node->len = len;
+    node->nav_id = 0;
+
+    pthread_mutex_lock(&m->out_lock);
+    int32_t inactive = __atomic_load_n(&m->closed, __ATOMIC_ACQUIRE)
+        || __atomic_load_n(&m->released, __ATOMIC_ACQUIRE)
+        || m->close_requested;
+    if (!inactive) {
+        if (m->out_tail != NULL) {
+            m->out_tail->next = node;
+        } else {
+            m->out_head = node;
+        }
+        m->out_tail = node;
+    }
+    pthread_mutex_unlock(&m->out_lock);
+
+    if (inactive) {
+        free(copy);
+        free(node);
+        return 0;
+    }
+    g_main_context_wakeup(NULL);
+    return 1;
+}
+
+void vasa_mbox_request_close_async(void *mbox) {
+    vasa_mbox_t *m = (vasa_mbox_t *)mbox;
+    if (m == NULL || !m->out_lock_init || __atomic_load_n(&m->released, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+    pthread_mutex_lock(&m->out_lock);
+    m->close_requested = 1;
+    pthread_mutex_unlock(&m->out_lock);
+    g_main_context_wakeup(NULL);
+}
+
+int32_t vasa_mbox_pump_async(void *mbox) {
+    vasa_mbox_t *m = (vasa_mbox_t *)mbox;
+    if (m == NULL || !m->out_lock_init || __atomic_load_n(&m->released, __ATOMIC_ACQUIRE)) {
+        return 1;
+    }
+    pthread_mutex_lock(&m->out_lock);
+    vasa_script_node_t *cur = m->out_head;
+    m->out_head = NULL;
+    m->out_tail = NULL;
+    int32_t close_req = m->close_requested;
+    pthread_mutex_unlock(&m->out_lock);
+
+    if (close_req) {
+        vasa_free_script_list(cur);
+        __atomic_store_n(&m->closed, 1, __ATOMIC_RELEASE);
+        return 1;
+    }
+    while (cur != NULL) {
+        vasa_script_node_t *next = cur->next;
+        if (cur->script != NULL && !__atomic_load_n(&m->closed, __ATOMIC_ACQUIRE)) {
+            vasa_mbox_eval_js(m, cur->script, cur->len);
+        }
+        if (cur->script != NULL) {
+            free(cur->script);
+        }
+        free(cur);
+        cur = next;
+    }
+    return 0;
 }
 
 vasa_gcallback_fn vasa_window_destroy_cb(void) {
@@ -762,6 +1298,10 @@ vasa_gcallback_fn vasa_load_changed_cb(void) {
 
 vasa_gcallback_fn vasa_load_failed_cb(void) {
     return (vasa_gcallback_fn)vasa_on_load_failed;
+}
+
+vasa_gcallback_fn vasa_decide_policy_cb(void) {
+    return (vasa_gcallback_fn)vasa_on_decide_policy;
 }
 
 vasa_destroy_fn vasa_mbox_destroy_cb(void) {

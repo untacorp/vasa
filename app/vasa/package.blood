@@ -4,7 +4,7 @@ Package {
     version: "0.1.0"
     src: "."
     entry: "vasa.cli.main"
-    caps: [.Env, .Fs, .Process, .Stdio]
+    caps: [.Clock, .Env, .Fs, .Process, .Stdio]
     deps: [
         Dep { name: "vasa.core" }
     ]

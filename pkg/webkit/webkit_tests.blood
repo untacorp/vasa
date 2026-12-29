@@ -165,3 +165,104 @@ test "BridgeSys C mailbox allocates 64-hex token and enforces null/bounds safety
         assert vasa.webkit.cabi.BridgeSys.vasa_mbox_closed(.None) == 1
     }
 }
+
+test "run_app_with_navigation intercepts external links and emits origin-checked backend events" {
+    let config = vasa.core.WindowConfig { title: "Nav Hook Test", width: 800, height: 600 }
+    let policy = vasa.core.CapabilityPolicy { allow_all: false, allowed_cmds: ["greet"] }
+    let emit_fake = std.sync.Shared.new_mutex(FakeHostState {})
+    defer std.sync.Shared.release_mutex(move emit_fake)
+    let emit_handle = emit_fake.share()
+    defer std.sync.Shared.release_mutex(move emit_handle)
+
+    provide { WebViewHost.Fake(emit_handle) } {
+        let s = WebViewHost.open(config)?
+        WebViewHost.load(s, .Uri("https://evil.example/"))?
+        // Untrusted active page must NOT receive default vasa://localhost events.
+        emit_event(s, "secret", "must_drop")?
+        WebViewHost.load(s, .Uri("vasa://localhost/index.html"))?
+        emit_event(s, "ready", "booted")?
+        emit_json(s, "metrics", "{\"ok\":true}")?
+        WebViewHost.close(s)
+
+        let post_close_failed = try {
+            emit_event(s, "after", "close")?
+            false
+        } catch {
+            vasa.core.Error.Platform { .. } => true
+            vasa.core.Error.Config { .. } | vasa.core.Error.PermissionDenied { .. } | vasa.core.Error.IpcDecode { .. } | vasa.core.Error.InvalidPath { .. } => false
+        }
+        assert post_close_failed
+    }
+
+    emit_fake.with_mutex { st =>
+        assert st.evaled_scripts.len() == 2
+        assert st.evaled_scripts[0].contains("_emit(\"ready\", \"booted\")")
+        assert st.evaled_scripts[1].contains("_emit(\"metrics\", JSON.parse(")
+        assert st.closed
+    }
+
+    let nav_fake = std.sync.Shared.new_mutex(FakeHostState {
+        nav_requests: [
+            vasa.core.NavigationRequest { uri: "vasa://localhost/about.html", kind: .Navigation },
+            vasa.core.NavigationRequest { uri: "https://evil.example/phish", kind: .NewWindow },
+            vasa.core.NavigationRequest { uri: "https://user@evil.com/", kind: .NewWindow },
+            vasa.core.NavigationRequest { uri: "file:///etc/passwd", kind: .Navigation },
+        ],
+    })
+    defer std.sync.Shared.release_mutex(move nav_fake)
+    let nav_handle = nav_fake.share()
+    defer std.sync.Shared.release_mutex(move nav_handle)
+    let html_asset = vasa.core.StaticAsset.from_text("index.html", "<h1>Nav Test</h1>")?
+
+    provide { WebViewHost.Fake(nav_handle) } {
+        run_app_with_navigation(
+            config,
+            .Uri("vasa://localhost/index.html"),
+            policy,
+            [html_asset],
+            { req => vasa.core.open_external_navigation(req) },
+        ) { _cmd, _p => .Ok("") } catch {
+            err => assert vasa.core.Error.describe(err) == ""
+        }
+    }
+
+    nav_fake.with_mutex { st =>
+        assert st.allowed_origin_patterns is .Some("vasa://localhost/*")
+        assert st.nav_decisions.len() == 4
+        assert st.nav_decisions[0].0 == "vasa://localhost/about.html" && (st.nav_decisions[0].1 is .Allow)
+        assert st.nav_decisions[1].0 == "https://evil.example/phish" && (st.nav_decisions[1].1 is .OpenExternal)
+        assert st.nav_decisions[2].0 == "https://user@evil.com/" && (st.nav_decisions[2].1 is .Deny)
+        assert st.nav_decisions[3].0 == "file:///etc/passwd" && (st.nav_decisions[3].1 is .Deny)
+        assert st.current_uri == "vasa://localhost/about.html"
+        assert st.closed
+    }
+}
+
+test "BridgeSys async emit/pump, bounded strlen, CAS retain, and close race safety without display" {
+    provide { vasa.webkit.cabi.BridgeSys, vasa.webkit.cabi.WebKitSys, WebViewHost.GtkWebKit } {
+        let mbox = vasa.webkit.cabi.BridgeSys.vasa_mbox_new(.None, .None, .None, .None, .None)
+        assert mbox is .Some(_)
+        let ro = mbox.map { move p => std.ffi.Ptr.as_const(p) }
+
+        vasa.webkit.cabi.BridgeSys.vasa_mbox_set_nav_intercept(mbox, 1)
+        assert vasa.webkit.cabi.BridgeSys.vasa_mbox_peek_nav_len(ro) == -1
+        assert vasa.webkit.cabi.BridgeSys.vasa_mbox_peek_nav_kind(ro) == -1
+
+        // Retain two extra refs so freeing on main does not UAF before worker retention/release.
+        vasa.webkit.cabi.BridgeSys.vasa_mbox_retain(mbox)
+        let queued = vasa.webkit.cabi.BridgeSys.vasa_mbox_emit_js_async(mbox, .Some(c"hi"), 99999u64)
+        assert queued == 1
+        assert vasa.webkit.cabi.BridgeSys.vasa_mbox_pump_async(mbox) == 0
+
+        vasa.webkit.cabi.BridgeSys.vasa_mbox_request_close_async(mbox)
+        // Must reject emit immediately once close_requested is set even before pump runs.
+        assert vasa.webkit.cabi.BridgeSys.vasa_mbox_emit_js_async(mbox, .Some(c"late"), 4u64) == 0
+        assert vasa.webkit.cabi.BridgeSys.vasa_mbox_pump_async(mbox) == 1
+
+        // Releasing main ref leaves retained worker ref valid; retaining again after free must still track refcount!
+        vasa.webkit.cabi.BridgeSys.vasa_mbox_free(mbox)
+        vasa.webkit.cabi.BridgeSys.vasa_mbox_retain(mbox)
+        vasa.webkit.cabi.BridgeSys.vasa_mbox_release_ref(mbox)
+        vasa.webkit.cabi.BridgeSys.vasa_mbox_release_ref(mbox)
+    }
+}

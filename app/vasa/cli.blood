@@ -1,4 +1,4 @@
-/// CLI entrypoint for `vasa` (`vasa new`, `vasa doctor`, `vasa gen`).
+/// CLI entrypoint for `vasa` (`vasa new`, `vasa doctor`, `vasa gen`, `vasa dev`).
 namespace vasa.cli
 
 pub const VERSION: str = "0.1.0"
@@ -10,7 +10,7 @@ pub const VERSION: str = "0.1.0"
     about: "Lightweight Tauri-style WebView desktop app framework for Blood",
 )
 pub struct RootArgs {
-    @cli.Command(positional: true, value_name: "COMMAND", help: "Subcommand: new | doctor | gen")
+    @cli.Command(positional: true, value_name: "COMMAND", help: "Subcommand: new | doctor | gen | dev")
     pub command: str
 }
 
@@ -26,6 +26,9 @@ pub struct NewArgs {
 
     @cli.Command(long: "name", value_name: "NAME", help: "Blood package name (defaults to directory basename)")
     pub app_name: Option<str>
+
+    @cli.Command(long: "vasa-path", value_name: "DIR", help: "Relative path to local vasa checkout (for workspace members)")
+    pub vasa_path: Option<str> = .None
 }
 
 @derive(cli.Command, Copy)
@@ -55,14 +58,52 @@ pub struct GenArgs {
     @cli.Command(long: "ns", value_name: "NAMESPACE", help: "Target Blood namespace for generated assets (defaults to scanned namespace)")
     pub module_ns: Option<str>
 
-    @cli.Command(long: "assets-out", value_name: "FILE", help: "Output .blood file path for embedded assets (pass \"\" to skip)")
-    pub assets_out: str = "src/vasa_assets.blood"
+    @cli.Command(long: "assets-out", value_name: "FILE", help: "Output .blood file path (defaults to <src>/vasa_assets.blood; pass \"\" to skip)")
+    pub assets_out: Option<str> = .None
 
-    @cli.Command(long: "js-out", value_name: "FILE", help: "Output ES module .js file path for frontend bindings (pass \"\" to skip)")
-    pub js_out: str = "ui/vasa_api.js"
+    @cli.Command(long: "js-out", value_name: "FILE", help: "Output ES module .js path (defaults to <ui>/vasa_api.js; pass \"\" to skip)")
+    pub js_out: Option<str> = .None
 
-    @cli.Command(long: "dts-out", value_name: "FILE", help: "Output TypeScript .d.ts declarations path (pass \"\" to skip)")
-    pub dts_out: str = "ui/vasa_api.d.ts"
+    @cli.Command(long: "dts-out", value_name: "FILE", help: "Output TypeScript .d.ts path (defaults to <ui>/vasa_api.d.ts; pass \"\" to skip)")
+    pub dts_out: Option<str> = .None
+}
+
+@derive(cli.Command)
+@cli.Command(
+    name: "vasa dev",
+    version: "0.1.0",
+    about: "Watch Blood/UI sources, regenerate assets & JS/TS wrappers, and optionally restart app",
+)
+pub struct DevArgs {
+    @cli.Command(long: "src", value_name: "DIR", help: "Blood source directory to watch")
+    pub src_dir: str = "src"
+
+    @cli.Command(long: "ui", value_name: "DIR", help: "Frontend UI asset directory to watch")
+    pub ui_dir: str = "ui"
+
+    @cli.Command(long: "ns", value_name: "NAMESPACE", help: "Target Blood namespace for generated assets")
+    pub module_ns: Option<str> = .None
+
+    @cli.Command(long: "assets-out", value_name: "FILE", help: "Output .blood file path (defaults to <src>/vasa_assets.blood; pass \"\" to skip)")
+    pub assets_out: Option<str> = .None
+
+    @cli.Command(long: "js-out", value_name: "FILE", help: "Output ES module .js path (defaults to <ui>/vasa_api.js; pass \"\" to skip)")
+    pub js_out: Option<str> = .None
+
+    @cli.Command(long: "dts-out", value_name: "FILE", help: "Output TypeScript .d.ts path (defaults to <ui>/vasa_api.d.ts; pass \"\" to skip)")
+    pub dts_out: Option<str> = .None
+
+    @cli.Command(long: "entry", value_name: "ENTRY", help: "Optional Blood entry symbol to build and run/restart on changes")
+    pub entry: Option<str> = .None
+
+    @cli.Command(long: "interval-ms", value_name: "MS", help: "Polling interval in milliseconds")
+    pub interval_ms: u64 = 500u64
+
+    @cli.Command(long: "once", help: "Run a single codegen/build check pass and exit")
+    pub once: bool = false
+
+    @cli.Command(long: "max-polls", value_name: "N", help: "Optional maximum watch poll iterations (0 = until interrupted)")
+    pub max_polls: u64 = 0u64
 }
 
 priv fn tail_args(raw: Vec<str>, from: u64) -> Vec<str> {
@@ -143,30 +184,61 @@ pub fn run_new(args: NewArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         }
     }
 
-    let manifest = "Package {\n    name: \"${pkg_name}\"\n    version: \"0.1.0\"\n    toolchain: \"0.0.25\"\n    src: \"src\"\n    entry: \"${pkg_name}.main\"\n    caps: [.Fs, .Stdio]\n    deps: [\n        Dep { name: \"vasa.core\", source: .Git { url: \"https://github.com/untacorp/vasa\", branch: \"main\", path: \"pkg/core\" }, caps: [] }\n        Dep { name: \"vasa.webkit\", source: .Git { url: \"https://github.com/untacorp/vasa\", branch: \"main\", path: \"pkg/webkit\" }, caps: [], allow_ffi: true }\n    ]\n}\n"
-    let html = "<!doctype html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"utf-8\">\n  <title>${pkg_name}</title>\n  <style>\n    body { font-family: system-ui, sans-serif; margin: 2rem; background: #121216; color: #f4f4f6; }\n    button { padding: 0.6rem 1.2rem; font-size: 1rem; border-radius: 6px; border: 0; background: #e11d48; color: white; cursor: pointer; }\n  </style>\n</head>\n<body>\n  <h1>${pkg_name}</h1>\n  <p id=\"status\">Ready</p>\n  <button id=\"ping\">Invoke Blood</button>\n  <script>\n    document.getElementById('ping').addEventListener('click', async function() {\n      const res = await window.vasa.invoke('greet', 'Blood');\n      document.getElementById('status').textContent = res;\n    });\n  </script>\n</body>\n</html>\n"
-    let main_src = "namespace ${pkg_name}\n\npub fn main() -> u8 {\n    let config = vasa.core.WindowConfig { title: \"${pkg_name}\", width: 960, height: 640 }\n    let policy = vasa.core.CapabilityPolicy { allow_all: false, allowed_cmds: [\"greet\"] }\n    provide {\n        vasa.webkit.cabi.BridgeSys,\n        vasa.webkit.cabi.WebKitSys,\n        vasa.webkit.WebViewHost.GtkWebKit,\n        std.sys.SystemFs,\n        std.sys.SystemStdio,\n    } {\n        let html = std.sys.Fs.read_text(\"ui/index.html\") catch {\n            std.sys.IoError { .. } | std.Malformed => \"<h1>Missing ui/index.html</h1>\"\n        }\n        vasa.webkit.run_app(config, .Html(html), policy) { cmd, payload =>\n            if cmd == \"greet\" { .Ok(\"Hello from Blood ($${payload})!\") } else { .Err(\"unknown: $${cmd}\") }\n        } catch {\n            err => {\n                std.sys.Stdio.eprintln(vasa.core.Error.describe(err))\n                return 1u8\n            }\n        }\n    }\n    0u8\n}\n"
+    let (toolchain_line, deps_block) = match args.vasa_path {
+        .Some(local_root) => {
+            let norm_root = std.path.normalize(local_root)
+            let core_path = std.path.join(norm_root, "pkg/core")
+            let wk_path = std.path.join(norm_root, "pkg/webkit")
+            (
+                "",
+                "        Dep { name: \"vasa.core\", source: .Path { path: \"${core_path}\" }, caps: [] }\n        Dep { name: \"vasa.webkit\", source: .Path { path: \"${wk_path}\" }, caps: [], allow_ffi: true }\n",
+            )
+        }
+        .None => (
+            "    toolchain: \"0.0.25\"\n",
+            "        Dep { name: \"vasa.core\", source: .Git { url: \"https://github.com/untacorp/vasa\", branch: \"main\", path: \"pkg/core\" }, caps: [] }\n        Dep { name: \"vasa.webkit\", source: .Git { url: \"https://github.com/untacorp/vasa\", branch: \"main\", path: \"pkg/webkit\" }, caps: [], allow_ffi: true }\n",
+        )
+    }
+
+    let manifest = "Package {\n    name: \"${pkg_name}\"\n    version: \"0.1.0\"\n${toolchain_line}    src: \"src\"\n    entry: \"${pkg_name}.main\"\n    caps: [.Stdio]\n    test_caps: []\n    deps: [\n${deps_block}    ]\n}\n"
+    let html = "<!doctype html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"utf-8\">\n  <title>${pkg_name}</title>\n  <link rel=\"stylesheet\" href=\"/style.css\">\n</head>\n<body>\n  <main class=\"card\">\n    <h1>${pkg_name}</h1>\n    <p id=\"status\">Ready</p>\n    <div class=\"row\">\n      <button id=\"greet\">Greet Blood</button>\n      <button id=\"ping\" class=\"secondary\">Ping</button>\n    </div>\n  </main>\n  <script type=\"module\" src=\"/app.js\"></script>\n</body>\n</html>\n"
+    let css = "body { font-family: system-ui, sans-serif; margin: 2rem; background: #121216; color: #f4f4f6; }\n.card { max-width: 520px; margin: 2rem auto; padding: 1.5rem; border-radius: 10px; background: #1c1d24; border: 1px solid #2b2e3a; }\n.row { display: flex; gap: 0.75rem; margin-top: 1rem; }\nbutton { padding: 0.6rem 1.2rem; font-size: 1rem; border-radius: 6px; border: 0; background: #e11d48; color: white; cursor: pointer; }\nbutton.secondary { background: #334155; }\n"
+    let app_js = "import { greet, ping } from \"./vasa_api.js\";\n\nconst statusEl = document.getElementById(\"status\");\nwindow.vasa.on(\"status\", (msg) => {\n  statusEl.textContent = String(msg);\n});\ndocument.getElementById(\"greet\").addEventListener(\"click\", async () => {\n  try {\n    const reply = await greet({ name: \"Blood\" });\n    statusEl.textContent = reply.message;\n  } catch (err) {\n    statusEl.textContent = \"Error: \" + err.message;\n  }\n});\ndocument.getElementById(\"ping\").addEventListener(\"click\", async () => {\n  try {\n    statusEl.textContent = \"ping -> \" + await ping();\n  } catch (err) {\n    statusEl.textContent = \"Error: \" + err.message;\n  }\n});\n"
+    let main_src = "namespace ${pkg_name}\n\n@derive(std.Json, Eq, Show)\npub struct GreetArgs {\n    pub name: str\n}\n\n@derive(std.Json, Eq, Show)\npub struct GreetReply {\n    pub message: str\n}\n\n/// Greets the desktop frontend via typed JSON IPC.\n@derive(vasa.core.Command)\npub fn greet(args: GreetArgs) -> GreetReply {\n    GreetReply { message: \"Hello from Blood ($${args.name})!\" }\n}\n\n/// Health-check IPC command.\n@derive(vasa.core.Command)\npub fn ping() -> str {\n    \"pong\"\n}\n\npub fn build_router() -> vasa.core.CommandRouter {\n    let router = vasa.core.CommandRouter.new()\n    router.register(\"greet\", Command_for_greet)\n    router.register(\"ping\", Command_for_ping)\n    router\n}\n\npub fn main() -> u8 {\n    let config = vasa.core.WindowConfig { title: \"${pkg_name}\", width: 960, height: 640 }\n    let router = build_router()\n    let assets = bundled_assets()\n    provide {\n        vasa.webkit.cabi.BridgeSys,\n        vasa.webkit.cabi.WebKitSys,\n        vasa.webkit.WebViewHost.GtkWebKit,\n        std.sys.SystemStdio,\n    } {\n        vasa.webkit.run_router(config, .Uri(\"vasa://localhost/index.html\"), router, assets) catch {\n            err => {\n                std.sys.Stdio.eprintln(vasa.core.Error.describe(err))\n                return 1u8\n            }\n        }\n    }\n    0u8\n}\n"
 
     let pkg_path = std.path.join(args.dir, "package.blood")
     let html_path = std.path.join(ui_dir, "index.html")
+    let css_path = std.path.join(ui_dir, "style.css")
+    let app_js_path = std.path.join(ui_dir, "app.js")
     let main_path = std.path.join(src_dir, "main.blood")
-    std.sys.write_text(pkg_path, manifest) catch {
-        std.sys.IoError { kind, path } => {
-            std.sys.Stdio.eprintln("vasa new: failed writing `${path}`: ${kind}")
-            return 1u8
+    for pair in [
+        (pkg_path, manifest),
+        (html_path, html),
+        (css_path, css),
+        (app_js_path, app_js),
+        (main_path, main_src),
+    ] {
+        std.sys.write_text(pair.0, pair.1) catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("vasa new: failed writing `${path}`: ${kind}")
+                return 1u8
+            }
         }
     }
-    std.sys.write_text(html_path, html) catch {
-        std.sys.IoError { kind, path } => {
-            std.sys.Stdio.eprintln("vasa new: failed writing `${path}`: ${kind}")
-            return 1u8
-        }
-    }
-    std.sys.write_text(main_path, main_src) catch {
-        std.sys.IoError { kind, path } => {
-            std.sys.Stdio.eprintln("vasa new: failed writing `${path}`: ${kind}")
-            return 1u8
-        }
+
+    let gen_rc = execute_gen(
+        GenArgs {
+            src_dir,
+            ui_dir: ui_dir.clone(),
+            module_ns: .Some(pkg_name.clone()),
+            assets_out: .Some(std.path.join(src_dir, "vasa_assets.blood")),
+            js_out: .Some(std.path.join(ui_dir, "vasa_api.js")),
+            dts_out: .Some(std.path.join(ui_dir, "vasa_api.d.ts")),
+        },
+        true,
+    )
+    if gen_rc != 0u8 {
+        return gen_rc
     }
 
     std.sys.Stdio.write_out("vasa: created project `${pkg_name}` in ${args.dir}\n") catch {
@@ -231,8 +303,34 @@ priv fn write_generated_file(path: str, content: str) -> bool needs { std.sys.Fs
     true
 }
 
-pub fn run_gen(args: GenArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
-    let scan = scan_commands_excluding(args.src_dir, args.assets_out) catch {
+/// Resolves optional CLI output paths relative to `src_dir` and `ui_dir`, preserving explicit `""` skips.
+pub fn resolve_gen_outputs(
+    src_dir: str,
+    ui_dir: str,
+    assets_out: Option<str>,
+    js_out: Option<str>,
+    dts_out: Option<str>,
+) -> (str, str, str) {
+    let a = assets_out.clone() ?? std.path.join(src_dir, "vasa_assets.blood")
+    let j = js_out.clone() ?? std.path.join(ui_dir, "vasa_api.js")
+    let d = dts_out.clone() ?? std.path.join(ui_dir, "vasa_api.d.ts")
+    (a, j, d)
+}
+
+/// Clamps `vasa dev` polling interval to `10..=86_400_000` ms so `std.time.millis` never overflows or wraps negative.
+pub fn clamp_poll_ms(raw: u64) -> i64 {
+    std.num.clamp(raw, 10u64, 86_400_000u64).to_i64()
+}
+
+priv fn execute_gen(args: GenArgs, quiet: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let (assets_out, js_out, dts_out) = resolve_gen_outputs(
+        args.src_dir,
+        args.ui_dir,
+        args.assets_out,
+        args.js_out,
+        args.dts_out,
+    )
+    let scan = scan_commands_excluding(args.src_dir, assets_out) catch {
         err => {
             std.sys.Stdio.eprintln("vasa gen: ${vasa.core.Error.describe(err)}")
             return 1u8
@@ -240,18 +338,18 @@ pub fn run_gen(args: GenArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     }
 
     // Prepare all outputs in memory before touching disk to avoid partial codegen writes on error.
-    let dts_text: Option<str> = if !args.dts_out.is_empty() {
+    let dts_text: Option<str> = if !dts_out.is_empty() {
         .Some(render_ts_declarations(scan))
     } else {
         .None
     }
-    let js_text: Option<str> = if !args.js_out.is_empty() {
+    let js_text: Option<str> = if !js_out.is_empty() {
         .Some(render_js_client(scan))
     } else {
         .None
     }
     let asset_count: u64 = 0
-    let assets_text: Option<str> = if !args.assets_out.is_empty() {
+    let assets_text: Option<str> = if !assets_out.is_empty() {
         let ns = match args.module_ns {
             .Some(n) => n
             .None => match scan.first_namespace {
@@ -266,7 +364,7 @@ pub fn run_gen(args: GenArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
             }
         }
         if js_text is .Some(js_body) {
-            let rel_js = std.path.relative(std.path.normalize(args.ui_dir), std.path.normalize(args.js_out))
+            let rel_js = std.path.relative(std.path.normalize(args.ui_dir), std.path.normalize(js_out))
             if !rel_js.is_empty() && !rel_js.starts_with("..") && !std.path.is_abs(rel_js) {
                 let clean_js = vasa.core.sanitize_bundle_path(rel_js) catch {
                     err => {
@@ -304,25 +402,217 @@ pub fn run_gen(args: GenArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     }
 
     if dts_text is .Some(txt) {
-        if !write_generated_file(args.dts_out, txt) {
+        if !write_generated_file(dts_out, txt) {
             return 1u8
         }
     }
     if js_text is .Some(txt) {
-        if !write_generated_file(args.js_out, txt) {
+        if !write_generated_file(js_out, txt) {
             return 1u8
         }
     }
     if assets_text is .Some(txt) {
-        if !write_generated_file(args.assets_out, txt) {
+        if !write_generated_file(assets_out, txt) {
             return 1u8
         }
     }
 
-    std.sys.Stdio.write_out("vasa gen: ${scan.commands.len()} command(s), ${asset_count} asset(s)\n") catch {
+    if !quiet {
+        std.sys.Stdio.write_out("vasa gen: ${scan.commands.len()} command(s), ${asset_count} asset(s)\n") catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("vasa gen: failed writing stdout: ${kind}")
+                return 1u8
+            }
+        }
+    }
+    0u8
+}
+
+pub fn run_gen(args: GenArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    execute_gen(args, false)
+}
+
+priv fn build_dev_binary(entry: str, bin_path: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if (try std.path.parent(bin_path)).ok() is .Some(parent) {
+        if !parent.is_empty() {
+            std.sys.Fs.make_dir_all(parent) catch {
+                std.sys.IoError { kind, path } => {
+                    std.sys.Stdio.eprintln("vasa dev: failed creating `${path}`: ${kind}")
+                    return false
+                }
+            }
+        }
+    }
+    let cmd = std.sys.command("blood")
+    std.sys.arg(mut cmd, "build")
+    std.sys.arg(mut cmd, entry)
+    std.sys.arg(mut cmd, "-o")
+    std.sys.arg(mut cmd, bin_path)
+    let out = std.sys.Process.run_status(cmd) catch {
         std.sys.IoError { kind, .. } => {
-            std.sys.Stdio.eprintln("vasa gen: failed writing stdout: ${kind}")
+            std.sys.Stdio.eprintln("vasa dev: failed running `blood build`: ${kind}")
+            return false
+        }
+    }
+    let ok = match out.status {
+        .Code { code } => code == 0u8
+        _ => false
+    }
+    if !ok {
+        if !out.stderr.is_empty() {
+            std.sys.Stdio.eprintln(out.stderr)
+        } else if !out.stdout.is_empty() {
+            std.sys.Stdio.eprintln(out.stdout)
+        }
+        return false
+    }
+    true
+}
+
+priv fn spawn_dev_binary(bin_path: str) -> Option<std.sys.IoChild> needs { std.sys.Process, std.sys.Stdio } {
+    let cmd = std.sys.command(bin_path)
+    let opts = std.sys.SpawnOptions {
+        stdin: .Inherit,
+        stdout: .Inherit,
+        stderr: .Inherit,
+        own_group: false,
+        reset_sigpipe: true,
+    }
+    let child = std.sys.spawn_io(cmd, opts) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("vasa dev: failed launching `${bin_path}`: ${kind}")
+            return .None
+        }
+    }
+    .Some(move child)
+}
+
+priv fn consume_dev_child(move slot: Option<std.sys.IoChild>) needs { std.sys.Process } {
+    match slot {
+        .Some(c) => c.abort()
+        .None => ()
+    }
+}
+
+priv fn poll_dev_child(move slot: Option<std.sys.IoChild>, announce: bool) -> Option<std.sys.IoChild> needs { std.sys.Process, std.sys.Stdio } {
+    match slot {
+        .None => .None
+        .Some(c) => {
+            let exited = c.try_wait() catch {
+                std.sys.IoError { .. } => .Some(std.sys.Exit.Unknown)
+            }
+            if exited is .Some(status) {
+                c.abort()
+                if announce {
+                    std.sys.Stdio.eprintln("vasa dev: app exited (${status}); waiting for changes...")
+                }
+                .None
+            } else {
+                .Some(move c)
+            }
+        }
+    }
+}
+
+pub fn run_dev(args: DevArgs) -> u8 needs { std.sys.Clock, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let (assets_out, js_out, dts_out) = resolve_gen_outputs(
+        args.src_dir,
+        args.ui_dir,
+        args.assets_out,
+        args.js_out,
+        args.dts_out,
+    )
+    let gen_args = GenArgs {
+        src_dir: args.src_dir.clone(),
+        ui_dir: args.ui_dir.clone(),
+        module_ns: args.module_ns.clone(),
+        assets_out: .Some(assets_out.clone()),
+        js_out: .Some(js_out.clone()),
+        dts_out: .Some(dts_out.clone()),
+    }
+    let watch_paths = WatchPaths {
+        src_dir: args.src_dir.clone(),
+        ui_dir: args.ui_dir.clone(),
+        assets_out,
+        js_out,
+        dts_out,
+    }
+    let rc = execute_gen(gen_args, false)
+    if rc != 0u8 && args.once {
+        return rc
+    }
+
+    let last_sig = compute_watch_signature(watch_paths) catch {
+        err => {
+            std.sys.Stdio.eprintln("vasa dev: ${vasa.core.Error.describe(err)}")
             return 1u8
+        }
+    }
+
+    let bin_path = ".blood/vasa_dev_bin"
+    defer if std.sys.Fs.exists(bin_path) ?? false {
+        std.sys.Fs.remove(bin_path) catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("vasa dev: warning cleaning `${path}`: ${kind}")
+            }
+        }
+    }
+
+    if args.once {
+        if args.entry is .Some(entry) {
+            if !build_dev_binary(entry, bin_path) {
+                return 1u8
+            }
+        }
+        return rc
+    }
+
+    let child: Option<std.sys.IoChild> = if rc == 0u8 && (args.entry is .Some(entry)) {
+        if build_dev_binary(entry, bin_path) {
+            spawn_dev_binary(bin_path)
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+
+    let wait_dur = std.time.millis(clamp_poll_ms(args.interval_ms))
+    let polls: u64 = 0u64
+
+    loop {
+        if args.max_polls > 0u64 && polls >= args.max_polls {
+            consume_dev_child(move child)
+            break
+        }
+        polls += 1u64
+
+        let active = poll_dev_child(move child, args.entry is .Some(_))
+        std.sys.Clock.sleep(wait_dur)
+
+        let next_sig = compute_watch_signature(watch_paths) catch {
+            err => {
+                std.sys.Stdio.eprintln("vasa dev: ${vasa.core.Error.describe(err)}")
+                child = move active
+                continue
+            }
+        }
+        if next_sig != last_sig {
+            last_sig = next_sig
+            std.sys.Stdio.eprintln("vasa dev: change detected, regenerating...")
+            let regen_rc = execute_gen(gen_args, false)
+            if regen_rc == 0u8 && (args.entry is .Some(entry)) {
+                consume_dev_child(move active)
+                child = if build_dev_binary(entry, bin_path) {
+                    spawn_dev_binary(bin_path)
+                } else {
+                    .None
+                }
+            } else {
+                child = move active
+            }
+        } else {
+            child = move active
         }
     }
     0u8
@@ -330,6 +620,7 @@ pub fn run_gen(args: GenArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
 
 pub fn main() -> u8 {
     provide {
+        std.sys.Clock.Live,
         std.sys.SystemEnv,
         std.sys.SystemFs,
         std.sys.SystemProcess,
@@ -360,12 +651,20 @@ pub fn main() -> u8 {
             }
             return run_gen(parsed)
         }
+        if raw_args.len() > 0 && raw_args[0] == "dev" {
+            let parsed = try {
+                cli.parse_versioned<DevArgs>("vasa dev", VERSION, tail_args(raw_args, 1))?
+            } catch {
+                u => return report_cli_usage(u, "")
+            }
+            return run_dev(parsed)
+        }
         let parsed = try {
             cli.parse_versioned<RootArgs>("vasa", VERSION, raw_args)?
         } catch {
             u => return report_cli_usage(
                 u,
-                "Subcommands:\n  new <DIR> [--name PKG]     Scaffold a new Blood WebView desktop app\n  doctor [-q]                Check Blood and WebKitGTK/GTK3 host dependencies\n  gen [--src DIR] [--ui DIR] Generate embedded UI assets and JS/TS bindings\n",
+                "Subcommands:\n  new <DIR> [--name PKG]     Scaffold a new Blood WebView desktop app\n  doctor [-q]                Check Blood and WebKitGTK/GTK3 host dependencies\n  gen [--src DIR] [--ui DIR] Generate embedded UI assets and JS/TS bindings\n  dev [--src DIR] [--ui DIR] Watch sources, run vasa gen, and restart app\n",
             )
         }
         std.sys.Stdio.eprintln("vasa: unknown subcommand `${parsed.command}` (try `vasa --help`)")

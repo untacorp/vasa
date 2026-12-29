@@ -52,14 +52,31 @@ pub extern service BridgeSys {
         ucm: Option<std.ffi.MutPtr<()>>,
     ) -> Option<std.ffi.MutPtr<()>> = "vasa_mbox_new"
     fn vasa_mbox_retain(mbox: Option<std.ffi.MutPtr<()>>) = "vasa_mbox_retain"
+    fn vasa_mbox_release_ref(mbox: Option<std.ffi.MutPtr<()>>) = "vasa_mbox_release_ref"
     fn vasa_mbox_set_signals(
         mbox: Option<std.ffi.MutPtr<()>>,
         destroy_id: std.ffi.CULong,
         load_id: std.ffi.CULong,
         fail_id: std.ffi.CULong,
         msg_id: std.ffi.CULong,
+        policy_id: std.ffi.CULong,
     ) = "vasa_mbox_set_signals"
+    fn vasa_mbox_set_init_script(
+        mbox: Option<std.ffi.MutPtr<()>>,
+        script: Option<std.ffi.CStr>,
+        allow_patterns_nl: Option<std.ffi.CStr>,
+    ) -> i32 = "vasa_mbox_set_init_script"
     fn vasa_mbox_free(mbox: Option<std.ffi.MutPtr<()>>) = "vasa_mbox_free"
+
+    fn vasa_mbox_set_nav_intercept(mbox: Option<std.ffi.MutPtr<()>>, enabled: i32) = "vasa_mbox_set_nav_intercept"
+    fn vasa_mbox_peek_nav_len(mbox: Option<std.ffi.Ptr<()>>) -> i32 = "vasa_mbox_peek_nav_len"
+    fn vasa_mbox_peek_nav_kind(mbox: Option<std.ffi.Ptr<()>>) -> i32 = "vasa_mbox_peek_nav_kind"
+    fn vasa_mbox_peek_nav_into(
+        mbox: Option<std.ffi.Ptr<()>>,
+        @ptr mut out: [u8],
+        cap: u64,
+    ) -> i32 = "vasa_mbox_peek_nav_into"
+    fn vasa_mbox_resolve_nav(mbox: Option<std.ffi.MutPtr<()>>, decision_code: i32) = "vasa_mbox_resolve_nav"
 
     fn vasa_mbox_copy_token(
         mbox: Option<std.ffi.Ptr<()>>,
@@ -117,12 +134,20 @@ pub extern service BridgeSys {
         script: Option<std.ffi.CStr>,
         len: u64,
     ) = "vasa_mbox_eval_js_for_nav"
+    fn vasa_mbox_emit_js_async(
+        mbox: Option<std.ffi.MutPtr<()>>,
+        script: Option<std.ffi.CStr>,
+        len: u64,
+    ) -> i32 = "vasa_mbox_emit_js_async"
+    fn vasa_mbox_request_close_async(mbox: Option<std.ffi.MutPtr<()>>) = "vasa_mbox_request_close_async"
+    fn vasa_mbox_pump_async(mbox: Option<std.ffi.MutPtr<()>>) -> i32 = "vasa_mbox_pump_async"
 
     fn vasa_window_destroy_cb() -> Option<std.ffi.CFn<fn()>> = "vasa_window_destroy_cb"
     fn vasa_script_message_cb() -> Option<std.ffi.CFn<fn()>> = "vasa_script_message_cb"
     fn vasa_uri_scheme_cb() -> Option<std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, Option<std.ffi.MutPtr<()>>)>> = "vasa_uri_scheme_cb"
     fn vasa_load_changed_cb() -> Option<std.ffi.CFn<fn()>> = "vasa_load_changed_cb"
     fn vasa_load_failed_cb() -> Option<std.ffi.CFn<fn()>> = "vasa_load_failed_cb"
+    fn vasa_decide_policy_cb() -> Option<std.ffi.CFn<fn()>> = "vasa_decide_policy_cb"
     fn vasa_mbox_destroy_cb() -> Option<std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>)>> = "vasa_mbox_destroy_cb"
     fn vasa_mbox_closure_cb() -> Option<std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, Option<std.ffi.MutPtr<()>>)>> = "vasa_mbox_closure_cb"
 }

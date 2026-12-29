@@ -24,6 +24,75 @@ pub enum ContentSource {
     Uri(str)
 }
 
+@derive(Copy, Eq, Show)
+pub enum NavigationKind {
+    Navigation
+    NewWindow
+}
+
+@derive(Copy, Eq, Show)
+pub enum NavigationDecision {
+    Allow
+    Deny
+    OpenExternal
+}
+
+@derive(Eq, Show)
+pub struct NavigationRequest {
+    pub uri: str
+    pub kind: NavigationKind = .Navigation
+}
+
+/// Returns `true` when `raw_uri` is an `http://`, `https://`, or `mailto:` URI safe to hand off to an external browser/handler.
+pub fn is_safe_external_uri(raw_uri: str) -> bool {
+    if raw_uri.is_empty() {
+        return false
+    }
+    for i in 0..raw_uri.len() {
+        let b = raw_uri.byte(i)
+        if b <= ' ' || b >= 0x7fu8 {
+            return false
+        }
+    }
+    let lower = ascii_lower(raw_uri)
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return !extract_origin(raw_uri).is_empty()
+    }
+    if lower.starts_with("mailto:") {
+        let rest: view str = raw_uri[7..raw_uri.len()]
+        if rest.is_empty() || rest.starts_with("/") || rest.starts_with("?") {
+            return false
+        }
+        let rest_str = "${rest}"
+        let q_idx = rest_str.find("?") catch { std.NotFound => rest_str.len() }
+        let recip: view str = rest_str[0..q_idx]
+        let recip_str = "${recip}"
+        let at_idx = recip_str.find("@") catch { std.NotFound => return false }
+        return at_idx > 0 && at_idx + 1 < recip_str.len()
+    }
+    false
+}
+
+/// Strict app-only navigation policy: permits `vasa://localhost` inside the WebView and redirects safe external links outside.
+pub fn open_external_navigation(req: view NavigationRequest) -> NavigationDecision {
+    if extract_origin(req.uri) == "vasa://localhost" {
+        return .Allow
+    }
+    if is_safe_external_uri(req.uri) {
+        return .OpenExternal
+    }
+    .Deny
+}
+
+/// Locked-down navigation policy: permits only `vasa://localhost` and denies all external/popup navigation.
+pub fn strict_app_only_navigation(req: view NavigationRequest) -> NavigationDecision {
+    if extract_origin(req.uri) == "vasa://localhost" {
+        .Allow
+    } else {
+        .Deny
+    }
+}
+
 pub struct WindowConfig {
     pub title: str = "Vasa App"
     pub width: i32 = 1024

@@ -507,7 +507,55 @@ priv fn scan_source_into(source: str, mut result: ScanResult) fails { vasa.core.
     }
 }
 
-priv fn collect_blood_files(dir: str, excluded_norm: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+priv fn canonical_path(raw: str) -> str needs { std.sys.Fs } {
+    if raw.is_empty() {
+        return ""
+    }
+    std.path.resolve(raw) catch {
+        std.sys.IoError { .. } => {
+            if (try std.path.parent(raw)).ok() is .Some(parent) {
+                if (try std.path.file_name(raw)).ok() is .Some(leaf) {
+                    let res_parent = if parent.is_empty() {
+                        std.path.resolve(".") catch {
+                            std.sys.IoError { .. } => "."
+                        }
+                    } else {
+                        std.path.resolve(parent) catch {
+                            std.sys.IoError { .. } => std.path.normalize(parent)
+                        }
+                    }
+                    return std.path.normalize(std.path.join(res_parent, leaf))
+                }
+            }
+            std.path.normalize(raw)
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn fnv1a_64(bytes: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    for b in bytes {
+        h = (h ^ b.to_u64()) * 1099511628211u64
+    }
+    h
+}
+
+priv fn is_excluded_path(path: str, excluded_canon: [str]) -> bool needs { std.sys.Fs } {
+    if excluded_canon.len() == 0 {
+        return false
+    }
+    let cand = canonical_path(path)
+    let norm = std.path.normalize(path)
+    for ex in excluded_canon {
+        if !ex.is_empty() && (cand == ex || norm == ex) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn collect_blood_files(dir: str, excluded_canon: [str], mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
     let entries = std.sys.Fs.list(dir)?
     entries.sort_by { a, b => a.name.cmp(b.name) }
     for entry in entries {
@@ -515,12 +563,11 @@ priv fn collect_blood_files(dir: str, excluded_norm: str, mut out: Vec<str>) nee
             continue
         }
         let path = std.path.join(dir, entry.name)
-        let norm = std.path.normalize(path)
-        if !excluded_norm.is_empty() && norm == excluded_norm {
+        if is_excluded_path(path, excluded_canon) {
             continue
         }
         match entry.kind {
-            .Dir => collect_blood_files(path, excluded_norm, mut out)?
+            .Dir => collect_blood_files(path, excluded_canon, mut out)?
             .File => {
                 if entry.name.ends_with(".blood")
                     && !entry.name.ends_with("_tests.blood")
@@ -537,7 +584,7 @@ priv fn collect_blood_files(dir: str, excluded_norm: str, mut out: Vec<str>) nee
 /// Scans `.blood` source files under `src_dir` (excluding `excluded_file`) for `@derive(vasa.core.Command)` and `@derive(std.Json)`.
 pub fn scan_commands_excluding(src_dir: str, excluded_file: str) -> ScanResult needs { std.sys.Fs } fails { vasa.core.Error } {
     let files: Vec<str> = []
-    let excl = if excluded_file.is_empty() { "" } else { std.path.normalize(excluded_file) }
+    let excl: Vec<str> = if excluded_file.is_empty() { [] } else { [canonical_path(excluded_file)] }
     collect_blood_files(src_dir, excl, mut files) catch {
         std.sys.IoError { kind, path } => fail .Platform { message: "failed listing `${path}`: ${kind}" }
     }
@@ -717,6 +764,94 @@ priv fn collect_asset_files(dir: str, prefix: str, mut out: Vec<AssetFile>) need
             .Symlink | .Other => ()
         }
     }
+}
+
+priv fn collect_ui_watch_paths(dir: str, excluded_norms: [str], mut out: Vec<str>) needs { std.sys.Fs } fails { vasa.core.Error } {
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { kind, path } => fail .Platform { message: "failed listing `${path}`: ${kind}" }
+    }
+    entries.sort_by { a, b => a.name.cmp(b.name) }
+    for entry in entries {
+        if entry.hidden || entry.name == "." || entry.name == ".." {
+            continue
+        }
+        let path = std.path.join(dir, entry.name)
+        if is_excluded_path(path, excluded_norms) {
+            continue
+        }
+        match entry.kind {
+            .Dir => collect_ui_watch_paths(path, excluded_norms, mut out)?
+            .File => {
+                if !entry.name.ends_with(".d.ts") {
+                    out.push(path)
+                }
+            }
+            .Symlink | .Other => ()
+        }
+    }
+}
+
+pub struct WatchPaths {
+    pub src_dir: str
+    pub ui_dir: str
+    pub assets_out: str
+    pub js_out: str
+    pub dts_out: str
+}
+
+/// Computes a deterministic fingerprint over `src_dir` and `ui_dir` (excluding generated outputs) for `vasa dev`.
+pub fn compute_watch_signature(paths: view WatchPaths) -> str needs { std.sys.Fs } fails { vasa.core.Error } {
+    let src_excl: Vec<str> = if paths.assets_out.is_empty() { [] } else { [canonical_path(paths.assets_out)] }
+    let src_files: Vec<str> = []
+    collect_blood_files(paths.src_dir, src_excl, mut src_files) catch {
+        std.sys.IoError { kind, path } => fail .Platform { message: "failed listing `${path}`: ${kind}" }
+    }
+
+    let ui_excl: Vec<str> = []
+    if !paths.js_out.is_empty() {
+        ui_excl.push(canonical_path(paths.js_out))
+    }
+    if !paths.dts_out.is_empty() {
+        ui_excl.push(canonical_path(paths.dts_out))
+    }
+    let ui_files: Vec<str> = []
+    collect_ui_watch_paths(paths.ui_dir, ui_excl, mut ui_files)?
+
+    let all: Vec<str> = []
+    for p in src_files {
+        all.push(p.clone())
+    }
+    for p in ui_files {
+        all.push(p.clone())
+    }
+    all.sort()
+
+    let sig = ""
+    for path in all {
+        let stat_opt: Option<std.sys.Stat> = (try std.sys.Fs.stat(path)).ok()
+        match stat_opt {
+            .Some(meta) => {
+                // Hash file contents on MemFs (`modified.ns == 0`) and files <= 1 MiB to catch same-length edits.
+                if meta.modified.ns == 0 || meta.len <= 1_048_576u64 {
+                    let bytes = std.sys.Fs.read(path) catch {
+                        std.sys.IoError { kind, .. } => fail .Platform { message: "failed reading `${path}`: ${kind}" }
+                    }
+                    let h = fnv1a_64(bytes)
+                    sig.push("${path}:${meta.len}:${meta.modified.ns}:${h};")
+                } else {
+                    sig.push("${path}:${meta.len}:${meta.modified.ns};")
+                }
+            }
+            .None => {
+                let bytes = std.sys.Fs.read(path) catch {
+                    std.sys.IoError { kind, .. } => fail .Platform { message: "failed reading `${path}`: ${kind}" }
+                }
+                let h = fnv1a_64(bytes)
+                sig.push("${path}:${bytes.len()}:${h};")
+            }
+        }
+    }
+    sig
 }
 
 /// Scans `ui_dir` deterministically and validates all static asset paths.

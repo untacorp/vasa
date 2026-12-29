@@ -5,6 +5,7 @@ namespace vasa.webkit
 /// Events yielded by the WebView host event pump.
 pub enum HostEvent {
     UriRequest(str)
+    NavigationRequest(vasa.core.NavigationRequest)
     Ipc(vasa.core.IpcMessage)
     Closed
 }
@@ -13,6 +14,9 @@ pub service WebViewHost {
     fn open(config: vasa.core.WindowConfig) -> Option<std.ffi.MutPtr<()>> fails { vasa.core.Error }
     fn load(session: Option<std.ffi.MutPtr<()>>, content: vasa.core.ContentSource) fails { vasa.core.Error }
     fn current_uri(session: Option<std.ffi.MutPtr<()>>) -> str fails { vasa.core.Error }
+    fn set_allowed_origins(session: Option<std.ffi.MutPtr<()>>, policy: view vasa.core.CapabilityPolicy) fails { vasa.core.Error }
+    fn set_nav_intercept(session: Option<std.ffi.MutPtr<()>>, enabled: bool) fails { vasa.core.Error }
+    fn resolve_navigation(session: Option<std.ffi.MutPtr<()>>, decision: vasa.core.NavigationDecision) fails { vasa.core.Error }
     fn eval_js(session: Option<std.ffi.MutPtr<()>>, script: str) fails { vasa.core.Error }
     fn eval_js_for_nav(
         session: Option<std.ffi.MutPtr<()>>,
@@ -31,6 +35,11 @@ pub struct FakeHostState {
     pub evaled_scripts: Vec<str> = []
     pub uri_requests: Vec<str> = []
     pub uri_responses: Vec<vasa.core.AssetResponse> = []
+    pub allowed_origin_patterns: Option<str> = .Some("vasa://localhost/*")
+    pub nav_intercept: bool = false
+    pub nav_requests: Vec<vasa.core.NavigationRequest> = []
+    pub pending_nav: Option<vasa.core.NavigationRequest> = .None
+    pub nav_decisions: Vec<(str, vasa.core.NavigationDecision)> = []
     pub incoming_ipc: Vec<str> = []
     pub incoming_messages: Vec<vasa.core.IpcMessage> = []
     pub current_uri: str = ""
@@ -48,17 +57,54 @@ priv fn pop_first_owned<T>(mut items: Vec<T>) -> Option<T> {
     head
 }
 
+priv fn origin_to_webkit_pattern(raw: str) -> str {
+    let norm = vasa.core.extract_origin(raw)
+    if norm.is_empty() {
+        return ""
+    }
+    let sep = norm.find("://") catch { std.NotFound => return "" }
+    let scheme: view str = norm[0..sep]
+    let auth: view str = norm[(sep + 3)..norm.len()]
+    let host: view str = if auth.starts_with("[") {
+        let br = ("${auth}").find("]") catch { std.NotFound => return "" }
+        auth[0..(br + 1)]
+    } else if (try ("${auth}").find(":")).ok() is .Some(c) {
+        auth[0..c]
+    } else {
+        auth[0..auth.len()]
+    }
+    "${scheme}://${host}/*"
+}
+
+priv fn policy_allow_patterns_nl(policy: view vasa.core.CapabilityPolicy) -> Option<str> {
+    if policy.allow_all_origins {
+        return .None
+    }
+    let pats: Vec<str> = []
+    for o in policy.allowed_origins {
+        let pat = origin_to_webkit_pattern(o)
+        if !pat.is_empty() {
+            pats.push(pat)
+        }
+    }
+    .Some(std.text.join(pats, "\n"))
+}
+
 pub layer WebViewHost.Fake(state: std.sync.Shared<std.sync.Mutex<FakeHostState>>): WebViewHost {
     fn open(config: vasa.core.WindowConfig) -> Option<std.ffi.MutPtr<()>> fails { vasa.core.Error } {
         config.validate()?
         state.with_mutex { mut st =>
+            st.closed = false
             st.opened_titles.push(config.title.clone())
         }
         .None
     }
 
     fn load(_session: Option<std.ffi.MutPtr<()>>, content: vasa.core.ContentSource) fails { vasa.core.Error } {
-        state.with_mutex { mut st =>
+        let is_closed = state.with_mutex { mut st =>
+            if st.closed {
+                return true
+            }
             st.nav_id += 1
             // Mirror WebKitGTK faithfully: `load_html` sets active URI to `about:blank`.
             let label = match content {
@@ -72,18 +118,84 @@ pub layer WebViewHost.Fake(state: std.sync.Shared<std.sync.Mutex<FakeHostState>>
                 }
             }
             st.loaded_sources.push(label)
+            false
+        }
+        if is_closed {
+            fail .Platform { message: "invalid WebView session handle" }
         }
     }
 
     fn current_uri(_session: Option<std.ffi.MutPtr<()>>) -> str fails { vasa.core.Error } {
-        state.with_mutex { st =>
-            st.current_uri.clone()
+        let (closed, uri) = state.with_mutex { st =>
+            (st.closed, st.current_uri.clone())
+        }
+        if closed {
+            fail .Platform { message: "invalid WebView session handle" }
+        }
+        uri
+    }
+
+    fn set_allowed_origins(_session: Option<std.ffi.MutPtr<()>>, policy: view vasa.core.CapabilityPolicy) fails { vasa.core.Error } {
+        let is_closed = state.with_mutex { mut st =>
+            if st.closed {
+                return true
+            }
+            st.allowed_origin_patterns = policy_allow_patterns_nl(policy)
+            false
+        }
+        if is_closed {
+            fail .Platform { message: "invalid WebView session handle" }
+        }
+    }
+
+    fn set_nav_intercept(_session: Option<std.ffi.MutPtr<()>>, enabled: bool) fails { vasa.core.Error } {
+        let is_closed = state.with_mutex { mut st =>
+            if st.closed {
+                return true
+            }
+            st.nav_intercept = enabled
+            false
+        }
+        if is_closed {
+            fail .Platform { message: "invalid WebView session handle" }
+        }
+    }
+
+    fn resolve_navigation(_session: Option<std.ffi.MutPtr<()>>, decision: vasa.core.NavigationDecision) fails { vasa.core.Error } {
+        let is_closed = state.with_mutex { mut st =>
+            if st.closed {
+                return true
+            }
+            if st.pending_nav is .Some(req) {
+                let final_dec = if (decision is .OpenExternal) && !vasa.core.is_safe_external_uri(req.uri) {
+                    vasa.core.NavigationDecision.Deny
+                } else {
+                    decision
+                }
+                st.nav_decisions.push((req.uri.clone(), final_dec))
+                if (final_dec is .Allow) && (req.kind is .Navigation) {
+                    st.current_uri = req.uri.clone()
+                    st.nav_id += 1
+                }
+                st.pending_nav = .None
+            }
+            false
+        }
+        if is_closed {
+            fail .Platform { message: "invalid WebView session handle" }
         }
     }
 
     fn eval_js(_session: Option<std.ffi.MutPtr<()>>, script: str) fails { vasa.core.Error } {
-        state.with_mutex { mut st =>
+        let is_closed = state.with_mutex { mut st =>
+            if st.closed {
+                return true
+            }
             st.evaled_scripts.push(script.clone())
+            false
+        }
+        if is_closed {
+            fail .Platform { message: "invalid WebView session handle" }
         }
     }
 
@@ -93,21 +205,37 @@ pub layer WebViewHost.Fake(state: std.sync.Shared<std.sync.Mutex<FakeHostState>>
         expected_origin: str,
         script: str,
     ) fails { vasa.core.Error } {
-        state.with_mutex { mut st =>
+        let is_closed = state.with_mutex { mut st =>
+            if st.closed {
+                return true
+            }
             if expected_nav_id != 0u64 && st.nav_id != expected_nav_id {
-                return
+                return false
             }
             if !expected_origin.is_empty() && vasa.core.extract_origin(st.current_uri) != expected_origin {
-                return
+                return false
             }
             st.evaled_scripts.push(script.clone())
+            false
+        }
+        if is_closed {
+            fail .Platform { message: "invalid WebView session handle" }
         }
     }
 
     fn next_event(_session: Option<std.ffi.MutPtr<()>>) -> HostEvent fails { vasa.core.Error } {
         state.with_mutex { mut st =>
+            if st.closed {
+                return .Closed
+            }
             if pop_first_owned(mut st.uri_requests) is .Some(uri) {
                 return .UriRequest(uri)
+            }
+            if st.nav_intercept {
+                if pop_first_owned(mut st.nav_requests) is .Some(req) {
+                    st.pending_nav = .Some(req.clone())
+                    return .NavigationRequest(req)
+                }
             }
             if pop_first_owned(mut st.incoming_messages) is .Some(msg) {
                 return .Ipc(msg)
@@ -124,8 +252,15 @@ pub layer WebViewHost.Fake(state: std.sync.Shared<std.sync.Mutex<FakeHostState>>
     }
 
     fn reply_uri(_session: Option<std.ffi.MutPtr<()>>, move response: vasa.core.AssetResponse) fails { vasa.core.Error } {
-        state.with_mutex { mut st =>
+        let is_closed = state.with_mutex { mut st =>
+            if st.closed {
+                return true
+            }
             st.uri_responses.push(move response)
+            false
+        }
+        if is_closed {
+            fail .Platform { message: "invalid WebView session handle" }
         }
     }
 
@@ -268,18 +403,14 @@ pub layer WebViewHost.GtkWebKit: WebViewHost needs { vasa.webkit.cabi.BridgeSys,
         }
         provide { std.mem.Arena } {
             let boot_cs = to_cstr(vasa.core.init_script_with_token(token))?
-            let .Some(boot_script) = vasa.webkit.cabi.WebKitSys.webkit_user_script_new(
+            if vasa.webkit.cabi.BridgeSys.vasa_mbox_set_init_script(
+                .Some(mbox),
                 .Some(boot_cs),
-                vasa.webkit.cabi.WEBKIT_USER_CONTENT_INJECT_TOP_FRAME,
-                vasa.webkit.cabi.WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START,
-                .None,
-                .None,
-            ) else {
+                .Some(c"vasa://localhost/*"),
+            ) == 0 {
                 vasa.webkit.cabi.BridgeSys.vasa_mbox_free(.Some(mbox))
-                fail .Platform { message: "webkit_user_script_new returned NULL" }
+                fail .Platform { message: "vasa_mbox_set_init_script failed" }
             }
-            vasa.webkit.cabi.WebKitSys.webkit_user_content_manager_add_script(.Some(mgr), .Some(boot_script))
-            vasa.webkit.cabi.WebKitSys.webkit_user_script_unref(.Some(boot_script))
         }
 
         vasa.webkit.cabi.BridgeSys.vasa_mbox_retain(.Some(mbox))
@@ -331,7 +462,17 @@ pub layer WebViewHost.GtkWebKit: WebViewHost needs { vasa.webkit.cabi.BridgeSys,
             vasa.webkit.cabi.BridgeSys.vasa_mbox_closure_cb(),
             vasa.webkit.cabi.G_CONNECT_DEFAULT,
         )
-        vasa.webkit.cabi.BridgeSys.vasa_mbox_set_signals(.Some(mbox), destroy_id, load_id, fail_id, msg_id)
+
+        vasa.webkit.cabi.BridgeSys.vasa_mbox_retain(.Some(mbox))
+        let policy_id = vasa.webkit.cabi.WebKitSys.g_signal_connect_data(
+            .Some(wv),
+            .Some(c"decide-policy"),
+            vasa.webkit.cabi.BridgeSys.vasa_decide_policy_cb(),
+            .Some(mbox),
+            vasa.webkit.cabi.BridgeSys.vasa_mbox_closure_cb(),
+            vasa.webkit.cabi.G_CONNECT_DEFAULT,
+        )
+        vasa.webkit.cabi.BridgeSys.vasa_mbox_set_signals(.Some(mbox), destroy_id, load_id, fail_id, msg_id, policy_id)
 
         if vasa.webkit.cabi.WebKitSys.webkit_user_content_manager_register_script_message_handler(.Some(mgr), .Some(c"__vasa")) == 0 {
             vasa.webkit.cabi.BridgeSys.vasa_mbox_free(.Some(mbox))
@@ -365,6 +506,51 @@ pub layer WebViewHost.GtkWebKit: WebViewHost needs { vasa.webkit.cabi.BridgeSys,
         gtk_current_uri(session)?
     }
 
+    fn set_allowed_origins(session: Option<std.ffi.MutPtr<()>>, policy: view vasa.core.CapabilityPolicy) fails { vasa.core.Error } {
+        let .Some(mbox) = session else {
+            fail .Platform { message: "invalid WebView session handle" }
+        }
+        let wv = vasa.webkit.cabi.BridgeSys.vasa_mbox_webview(session)
+        if wv is .None {
+            fail .Platform { message: "invalid WebView session handle" }
+        }
+        let token = read_mbox_token(mbox)?
+        provide { std.mem.Arena } {
+            let boot_cs = to_cstr(vasa.core.init_script_with_token(token))?
+            let ok = match policy_allow_patterns_nl(policy) {
+                .Some(pats) => {
+                    let pats_cs = to_cstr(pats)?
+                    vasa.webkit.cabi.BridgeSys.vasa_mbox_set_init_script(session, .Some(boot_cs), .Some(pats_cs))
+                }
+                .None => vasa.webkit.cabi.BridgeSys.vasa_mbox_set_init_script(session, .Some(boot_cs), .None)
+            }
+            if ok == 0 {
+                fail .Platform { message: "vasa_mbox_set_init_script failed" }
+            }
+        }
+    }
+
+    fn set_nav_intercept(session: Option<std.ffi.MutPtr<()>>, enabled: bool) fails { vasa.core.Error } {
+        let wv = vasa.webkit.cabi.BridgeSys.vasa_mbox_webview(session)
+        if wv is .None {
+            fail .Platform { message: "invalid WebView session handle" }
+        }
+        vasa.webkit.cabi.BridgeSys.vasa_mbox_set_nav_intercept(session, if enabled { 1 } else { 0 })
+    }
+
+    fn resolve_navigation(session: Option<std.ffi.MutPtr<()>>, decision: vasa.core.NavigationDecision) fails { vasa.core.Error } {
+        let wv = vasa.webkit.cabi.BridgeSys.vasa_mbox_webview(session)
+        if wv is .None {
+            fail .Platform { message: "invalid WebView session handle" }
+        }
+        let code = match decision {
+            .Allow => 0
+            .Deny => 1
+            .OpenExternal => 2
+        }
+        vasa.webkit.cabi.BridgeSys.vasa_mbox_resolve_nav(session, code)
+    }
+
     fn eval_js(session: Option<std.ffi.MutPtr<()>>, script: str) fails { vasa.core.Error } {
         let wv = vasa.webkit.cabi.BridgeSys.vasa_mbox_webview(session)
         if wv is .None {
@@ -395,6 +581,12 @@ pub layer WebViewHost.GtkWebKit: WebViewHost needs { vasa.webkit.cabi.BridgeSys,
     fn next_event(session: Option<std.ffi.MutPtr<()>>) -> HostEvent fails { vasa.core.Error } {
         let ro = session.map { move p => std.ffi.Ptr.as_const(p) }
         loop {
+            if vasa.webkit.cabi.BridgeSys.vasa_mbox_pump_async(session) != 0 {
+                return .Closed
+            }
+            if vasa.webkit.cabi.BridgeSys.vasa_mbox_closed(ro) != 0 {
+                return .Closed
+            }
             let uri_len = vasa.webkit.cabi.BridgeSys.vasa_mbox_peek_uri_len(ro)
             if uri_len >= 0 {
                 let cap = uri_len.to_u64()
@@ -407,6 +599,25 @@ pub layer WebViewHost.GtkWebKit: WebViewHost needs { vasa.webkit.cabi.BridgeSys,
                     }
                 }
                 return .UriRequest(uri)
+            }
+            let nav_len = vasa.webkit.cabi.BridgeSys.vasa_mbox_peek_nav_len(ro)
+            if nav_len >= 0 {
+                let kind_raw = vasa.webkit.cabi.BridgeSys.vasa_mbox_peek_nav_kind(ro)
+                let cap = nav_len.to_u64()
+                let buf = Vec.filled<u8>(cap, 0u8)
+                let copied = vasa.webkit.cabi.BridgeSys.vasa_mbox_peek_nav_into(ro, mut buf, cap)
+                let uri = std.text.from_utf8(buf.slice(0u64, copied.to_u64())) catch {
+                    std.Malformed => {
+                        vasa.webkit.cabi.BridgeSys.vasa_mbox_resolve_nav(session, 1)
+                        fail .IpcDecode { message: "non-UTF8 navigation URI received from WebView" }
+                    }
+                }
+                let kind = if kind_raw == 1 {
+                    vasa.core.NavigationKind.NewWindow
+                } else {
+                    vasa.core.NavigationKind.Navigation
+                }
+                return .NavigationRequest(vasa.core.NavigationRequest { uri, kind })
             }
             let pending_len = vasa.webkit.cabi.BridgeSys.vasa_mbox_peek_len(ro)
             if pending_len >= 0 {
@@ -458,16 +669,58 @@ pub layer WebViewHost.GtkWebKit: WebViewHost needs { vasa.webkit.cabi.BridgeSys,
     }
 }
 
-/// Runs a `vasa` desktop WebView window with a custom `vasa://` URI handler and origin+nav-checked IPC loop.
-pub fn run_app_with_protocol(
+/// Emits a string event to frontend listeners on `expected_origin` (`vasa://localhost` if default).
+pub fn emit_event_for_origin(
+    session: Option<std.ffi.MutPtr<()>>,
+    expected_origin: str,
+    event_name: str,
+    payload: str,
+) needs { WebViewHost } fails { vasa.core.Error } {
+    WebViewHost.eval_js_for_nav(session, 0u64, expected_origin, vasa.core.render_emit_script(event_name, payload))?
+}
+
+/// Emits a string event safely to `vasa://localhost` frontend listeners registered via `window.vasa.on(event_name, cb)`.
+pub fn emit_event(
+    session: Option<std.ffi.MutPtr<()>>,
+    event_name: str,
+    payload: str,
+) needs { WebViewHost } fails { vasa.core.Error } {
+    emit_event_for_origin(session, "vasa://localhost", event_name, payload)?
+}
+
+/// Emits a validated JSON payload safely to frontend listeners on `expected_origin`.
+pub fn emit_json_for_origin(
+    session: Option<std.ffi.MutPtr<()>>,
+    expected_origin: str,
+    event_name: str,
+    raw_json: str,
+) needs { WebViewHost } fails { vasa.core.Error } {
+    let script = vasa.core.render_emit_json_script(event_name, raw_json)?
+    WebViewHost.eval_js_for_nav(session, 0u64, expected_origin, script)?
+}
+
+/// Emits a validated JSON payload safely to `vasa://localhost` frontend listeners registered via `window.vasa.on(event_name, cb)`.
+pub fn emit_json(
+    session: Option<std.ffi.MutPtr<()>>,
+    event_name: str,
+    raw_json: str,
+) needs { WebViewHost } fails { vasa.core.Error } {
+    emit_json_for_origin(session, "vasa://localhost", event_name, raw_json)?
+}
+
+priv fn run_event_loop(
     config: vasa.core.WindowConfig,
     content: vasa.core.ContentSource,
     policy: vasa.core.CapabilityPolicy,
+    intercept_nav: bool,
     on_uri: str -> vasa.core.AssetResponse from { on_uri },
+    on_nav: vasa.core.NavigationRequest -> vasa.core.NavigationDecision from { on_nav },
     handler: (str, str) -> Result<str, str> from { handler },
 ) needs { WebViewHost } fails { vasa.core.Error } {
     let sess = WebViewHost.open(config)?
     defer WebViewHost.close(sess)
+    WebViewHost.set_allowed_origins(sess, policy)?
+    WebViewHost.set_nav_intercept(sess, intercept_nav)?
     WebViewHost.load(sess, content)?
     loop {
         match WebViewHost.next_event(sess)? {
@@ -475,6 +728,10 @@ pub fn run_app_with_protocol(
             .UriRequest(raw_uri) => {
                 let resp = on_uri(raw_uri)
                 WebViewHost.reply_uri(sess, move resp)?
+            }
+            .NavigationRequest(nav_req) => {
+                let decision = on_nav(nav_req)
+                WebViewHost.resolve_navigation(sess, decision)?
             }
             .Ipc(msg) => {
                 let reply_js = vasa.core.dispatch_ipc_with_origin(msg.raw_json, msg.origin_uri, policy, handler)
@@ -487,15 +744,10 @@ pub fn run_app_with_protocol(
     }
 }
 
-/// Opens a `vasa` desktop WebView window serving static `assets` under `vasa://localhost/`.
-/// Inline `.Html(html)` content is automatically mounted at `vasa://localhost/index.html` so it runs in the trusted origin.
-pub fn run_app_with_assets(
-    config: vasa.core.WindowConfig,
+priv fn mount_content_with_assets(
     content: vasa.core.ContentSource,
-    policy: vasa.core.CapabilityPolicy,
     assets: [vasa.core.StaticAsset],
-    handler: (str, str) -> Result<str, str> from { handler },
-) needs { WebViewHost } fails { vasa.core.Error } {
+) -> (vasa.core.ContentSource, Vec<vasa.core.StaticAsset>) fails { vasa.core.Error } {
     match content {
         .Html(html) => {
             let merged: Vec<vasa.core.StaticAsset> = [
@@ -506,24 +758,77 @@ pub fn run_app_with_assets(
                     merged.push(asset.clone())
                 }
             }
-            run_app_with_protocol(
-                config,
-                .Uri("vasa://localhost/index.html"),
-                policy,
-                { raw_uri => vasa.core.resolve_static_asset(raw_uri, merged) },
-                handler,
-            )?
+            (.Uri("vasa://localhost/index.html"), merged)
         }
         .Uri(_) => {
-            run_app_with_protocol(
-                config,
-                content,
-                policy,
-                { raw_uri => vasa.core.resolve_static_asset(raw_uri, assets) },
-                handler,
-            )?
+            let copy: Vec<vasa.core.StaticAsset> = []
+            for asset in assets {
+                copy.push(asset.clone())
+            }
+            (content.clone(), copy)
         }
     }
+}
+
+/// Runs a `vasa` desktop WebView window with a custom `vasa://` URI handler and origin+nav-checked IPC loop.
+pub fn run_app_with_protocol(
+    config: vasa.core.WindowConfig,
+    content: vasa.core.ContentSource,
+    policy: vasa.core.CapabilityPolicy,
+    on_uri: str -> vasa.core.AssetResponse from { on_uri },
+    handler: (str, str) -> Result<str, str> from { handler },
+) needs { WebViewHost } fails { vasa.core.Error } {
+    run_event_loop(
+        config,
+        content,
+        policy,
+        false,
+        on_uri,
+        { _nav => vasa.core.NavigationDecision.Allow },
+        handler,
+    )?
+}
+
+/// Opens a `vasa` desktop WebView window serving static `assets` under `vasa://localhost/`.
+/// Inline `.Html(html)` content is automatically mounted at `vasa://localhost/index.html` so it runs in the trusted origin.
+pub fn run_app_with_assets(
+    config: vasa.core.WindowConfig,
+    content: vasa.core.ContentSource,
+    policy: vasa.core.CapabilityPolicy,
+    assets: [vasa.core.StaticAsset],
+    handler: (str, str) -> Result<str, str> from { handler },
+) needs { WebViewHost } fails { vasa.core.Error } {
+    let (target, resolved_assets) = mount_content_with_assets(content, assets)?
+    run_event_loop(
+        config,
+        target,
+        policy,
+        false,
+        { raw_uri => vasa.core.resolve_static_asset(raw_uri, resolved_assets) },
+        { _nav => vasa.core.NavigationDecision.Allow },
+        handler,
+    )?
+}
+
+/// Opens a `vasa` desktop WebView window with an explicit optional `on_navigation` policy hook.
+pub fn run_app_with_navigation(
+    config: vasa.core.WindowConfig,
+    content: vasa.core.ContentSource,
+    policy: vasa.core.CapabilityPolicy,
+    assets: [vasa.core.StaticAsset],
+    on_navigation: vasa.core.NavigationRequest -> vasa.core.NavigationDecision from { on_navigation },
+    handler: (str, str) -> Result<str, str> from { handler },
+) needs { WebViewHost } fails { vasa.core.Error } {
+    let (target, resolved_assets) = mount_content_with_assets(content, assets)?
+    run_event_loop(
+        config,
+        target,
+        policy,
+        true,
+        { raw_uri => vasa.core.resolve_static_asset(raw_uri, resolved_assets) },
+        on_navigation,
+        handler,
+    )?
 }
 
 /// Opens a `vasa` desktop WebView window serving `assets` and routing commands via `router`.
@@ -535,6 +840,20 @@ pub fn run_router(
 ) needs { WebViewHost } fails { vasa.core.Error } {
     let policy = router.policy()
     run_app_with_assets(config, content, policy, assets) { cmd, payload =>
+        router.dispatch(cmd, payload)
+    }?
+}
+
+/// Opens a `vasa` desktop WebView window routing commands via `router` and enforcing an `on_navigation` policy.
+pub fn run_router_with_navigation(
+    config: vasa.core.WindowConfig,
+    content: vasa.core.ContentSource,
+    router: view vasa.core.CommandRouter,
+    assets: [vasa.core.StaticAsset],
+    on_navigation: vasa.core.NavigationRequest -> vasa.core.NavigationDecision from { on_navigation },
+) needs { WebViewHost } fails { vasa.core.Error } {
+    let policy = router.policy()
+    run_app_with_navigation(config, content, policy, assets, on_navigation) { cmd, payload =>
         router.dispatch(cmd, payload)
     }?
 }

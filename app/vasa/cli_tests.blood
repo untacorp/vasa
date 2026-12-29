@@ -6,18 +6,79 @@ test "CLI scaffolds a new vasa project with valid package.blood and HTML" {
         assert rc == 0u8
         let pkg = std.sys.Fs.read_text("my-desktop-app/package.blood")?
         let html = std.sys.Fs.read_text("my-desktop-app/ui/index.html")?
+        let app_js = std.sys.Fs.read_text("my-desktop-app/ui/app.js")?
+        let api_js = std.sys.Fs.read_text("my-desktop-app/ui/vasa_api.js")?
+        let api_dts = std.sys.Fs.read_text("my-desktop-app/ui/vasa_api.d.ts")?
         let main_src = std.sys.Fs.read_text("my-desktop-app/src/main.blood")?
+        let assets_src = std.sys.Fs.read_text("my-desktop-app/src/vasa_assets.blood")?
         assert pkg.contains("name: \"my_desktop_app\"")
         assert pkg.contains("allow_ffi: true")
-        assert html.contains("window.vasa.invoke('greet'")
-        assert main_src.contains("WebViewHost.GtkWebKit")
-        assert main_src.contains("vasa.webkit.cabi.BridgeSys")
-        assert main_src.contains("vasa.webkit.cabi.WebKitSys")
+        assert html.contains("src=\"/app.js\"")
+        assert app_js.contains("from \"./vasa_api.js\"")
+        assert api_js.contains("export async function greet(args)")
+        assert api_dts.contains("export interface GreetArgs")
+        assert main_src.contains("@derive(vasa.core.Command)")
+        assert main_src.contains("vasa.webkit.run_router(")
+        assert assets_src.contains("namespace my_desktop_app") && assets_src.contains("bundled_assets()")
 
-        let rc_num = run_new(NewArgs { dir: "1.0-my-app", app_name: .None })
+        let rc_num = run_new(NewArgs { dir: "1.0-my-app", app_name: .None, vasa_path: .Some("/tmp/vasa") })
         assert rc_num == 0u8
         let num_pkg = std.sys.Fs.read_text("1.0-my-app/package.blood")?
         assert num_pkg.contains("name: \"app_1_0_my_app\"")
+        assert num_pkg.contains("source: .Path { path: \"/tmp/vasa/pkg/webkit\" }")
+    }
+}
+
+test "vasa dev detects same-length MemFs edits, resolves defaults, and clamps poll interval" {
+    provide { std.sys.Clock.Live, std.sys.MemFs, std.sys.SystemProcess, std.sys.SystemStdio } {
+        let new_rc = run_new(NewArgs { dir: "dev-app", app_name: .None })
+        assert new_rc == 0u8
+
+        let (def_a, def_j, def_d) = resolve_gen_outputs("examples/hello_vasa/src", "examples/hello_vasa/ui", .None, .None, .None)
+        assert def_a == "examples/hello_vasa/src/vasa_assets.blood"
+        assert def_j == "examples/hello_vasa/ui/vasa_api.js"
+        assert def_d == "examples/hello_vasa/ui/vasa_api.d.ts"
+        let (skip_a, _, _) = resolve_gen_outputs("src", "ui", .Some(""), .None, .None)
+        assert skip_a == ""
+
+        assert clamp_poll_ms(0u64) == 10
+        assert clamp_poll_ms(std.u64.MAX) == 86_400_000
+
+        let paths = WatchPaths {
+            src_dir: "dev-app/src",
+            ui_dir: "dev-app/ui",
+            assets_out: "dev-app/src/vasa_assets.blood",
+            js_out: "dev-app/ui/vasa_api.js",
+            dts_out: "dev-app/ui/vasa_api.d.ts",
+        }
+        let sig_before = compute_watch_signature(paths)?
+
+        let dev_rc = run_dev(DevArgs {
+            src_dir: "dev-app/src",
+            ui_dir: "dev-app/ui",
+            once: true,
+        })
+        assert dev_rc == 0u8
+
+        // Regenerating generated outputs alone must NOT perturb the watch signature (avoids loops).
+        let sig_after_regen = compute_watch_signature(paths)?
+        assert sig_before == sig_after_regen
+
+        // Same-length edits under MemFs (`modified.ns == 0`) must still change the fingerprint!
+        std.sys.write_text("dev-app/ui/style.css", "body { color: red; }\n")?
+        let sig_same_len_a = compute_watch_signature(paths)?
+        std.sys.write_text("dev-app/ui/style.css", "body { color: tan; }\n")?
+        let sig_same_len_b = compute_watch_signature(paths)?
+        assert sig_same_len_a != sig_before
+        assert sig_same_len_b != sig_same_len_a
+
+        let poll_rc = run_dev(DevArgs {
+            src_dir: "dev-app/src",
+            ui_dir: "dev-app/ui",
+            interval_ms: 0u64,
+            max_polls: 1u64,
+        })
+        assert poll_rc == 0u8
     }
 }
 
@@ -80,9 +141,9 @@ test "vasa gen scans @derive(vasa.core.Command) with idempotency, keywords, bloc
             src_dir: "demo/src",
             ui_dir: "demo/ui",
             module_ns: .Some("custom_ns"),
-            assets_out: "demo/src/vasa_assets.blood",
-            js_out: "demo/ui/vasa_api.js",
-            dts_out: "demo/ui/vasa_api.d.ts",
+            assets_out: .Some("demo/src/vasa_assets.blood"),
+            js_out: .Some("demo/ui/vasa_api.js"),
+            dts_out: .Some("demo/ui/vasa_api.d.ts"),
         })
         assert rc == 0u8
 
@@ -118,9 +179,9 @@ test "vasa gen scans @derive(vasa.core.Command) with idempotency, keywords, bloc
             src_dir: "demo/src",
             ui_dir: "demo/missing_ui",
             module_ns: .None,
-            assets_out: "demo/out_assets.blood",
-            js_out: "demo/out.js",
-            dts_out: "demo/out.d.ts",
+            assets_out: .Some("demo/out_assets.blood"),
+            js_out: .Some("demo/out.js"),
+            dts_out: .Some("demo/out.d.ts"),
         })
         assert fail_rc == 1u8
         assert !(std.sys.Fs.exists("demo/out.d.ts") ?? false)
@@ -133,9 +194,9 @@ test "vasa gen scans @derive(vasa.core.Command) with idempotency, keywords, bloc
             src_dir: "bad/src",
             ui_dir: "demo/ui",
             module_ns: .None,
-            assets_out: "",
-            js_out: "",
-            dts_out: "",
+            assets_out: .Some(""),
+            js_out: .Some(""),
+            dts_out: .Some(""),
         })
         assert multi_rc == 1u8
     }
