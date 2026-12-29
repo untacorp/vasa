@@ -188,15 +188,18 @@ pub fn run_new(args: NewArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         .Some(local_root) => {
             let norm_root = std.path.normalize(local_root)
             let core_path = std.path.join(norm_root, "pkg/core")
+            let rt_path = std.path.join(norm_root, "pkg/runtime")
             let wk_path = std.path.join(norm_root, "pkg/webkit")
+            let mac_path = std.path.join(norm_root, "pkg/wkwebview")
+            let win_path = std.path.join(norm_root, "pkg/webview2")
             (
                 "",
-                "        Dep { name: \"vasa.core\", source: .Path { path: \"${core_path}\" }, caps: [] }\n        Dep { name: \"vasa.webkit\", source: .Path { path: \"${wk_path}\" }, caps: [], allow_ffi: true }\n",
+                "        Dep { name: \"vasa.core\", source: .Path { path: \"${core_path}\" }, caps: [] }\n        Dep { name: \"vasa.runtime\", source: .Path { path: \"${rt_path}\" }, caps: [] }\n        Dep { name: \"vasa.webkit\", source: .Path { path: \"${wk_path}\" }, caps: [], allow_ffi: true }\n        Dep { name: \"vasa.wkwebview\", source: .Path { path: \"${mac_path}\" }, caps: [], allow_ffi: true }\n        Dep { name: \"vasa.webview2\", source: .Path { path: \"${win_path}\" }, caps: [], allow_ffi: true }\n",
             )
         }
         .None => (
             "    toolchain: \"0.0.25\"\n",
-            "        Dep { name: \"vasa.core\", source: .Git { url: \"https://github.com/untacorp/vasa\", branch: \"main\", path: \"pkg/core\" }, caps: [] }\n        Dep { name: \"vasa.webkit\", source: .Git { url: \"https://github.com/untacorp/vasa\", branch: \"main\", path: \"pkg/webkit\" }, caps: [], allow_ffi: true }\n",
+            "        Dep { name: \"vasa.core\", source: .Git { url: \"https://github.com/untacorp/vasa\", branch: \"main\", path: \"pkg/core\" }, caps: [] }\n        Dep { name: \"vasa.runtime\", source: .Git { url: \"https://github.com/untacorp/vasa\", branch: \"main\", path: \"pkg/runtime\" }, caps: [] }\n        Dep { name: \"vasa.webkit\", source: .Git { url: \"https://github.com/untacorp/vasa\", branch: \"main\", path: \"pkg/webkit\" }, caps: [], allow_ffi: true }\n        Dep { name: \"vasa.wkwebview\", source: .Git { url: \"https://github.com/untacorp/vasa\", branch: \"main\", path: \"pkg/wkwebview\" }, caps: [], allow_ffi: true }\n        Dep { name: \"vasa.webview2\", source: .Git { url: \"https://github.com/untacorp/vasa\", branch: \"main\", path: \"pkg/webview2\" }, caps: [], allow_ffi: true }\n",
         )
     }
 
@@ -204,7 +207,7 @@ pub fn run_new(args: NewArgs) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let html = "<!doctype html>\n<html lang=\"en\">\n<head>\n  <meta charset=\"utf-8\">\n  <title>${pkg_name}</title>\n  <link rel=\"stylesheet\" href=\"/style.css\">\n</head>\n<body>\n  <main class=\"card\">\n    <h1>${pkg_name}</h1>\n    <p id=\"status\">Ready</p>\n    <div class=\"row\">\n      <button id=\"greet\">Greet Blood</button>\n      <button id=\"ping\" class=\"secondary\">Ping</button>\n    </div>\n  </main>\n  <script type=\"module\" src=\"/app.js\"></script>\n</body>\n</html>\n"
     let css = "body { font-family: system-ui, sans-serif; margin: 2rem; background: #121216; color: #f4f4f6; }\n.card { max-width: 520px; margin: 2rem auto; padding: 1.5rem; border-radius: 10px; background: #1c1d24; border: 1px solid #2b2e3a; }\n.row { display: flex; gap: 0.75rem; margin-top: 1rem; }\nbutton { padding: 0.6rem 1.2rem; font-size: 1rem; border-radius: 6px; border: 0; background: #e11d48; color: white; cursor: pointer; }\nbutton.secondary { background: #334155; }\n"
     let app_js = "import { greet, ping } from \"./vasa_api.js\";\n\nconst statusEl = document.getElementById(\"status\");\nwindow.vasa.on(\"status\", (msg) => {\n  statusEl.textContent = String(msg);\n});\ndocument.getElementById(\"greet\").addEventListener(\"click\", async () => {\n  try {\n    const reply = await greet({ name: \"Blood\" });\n    statusEl.textContent = reply.message;\n  } catch (err) {\n    statusEl.textContent = \"Error: \" + err.message;\n  }\n});\ndocument.getElementById(\"ping\").addEventListener(\"click\", async () => {\n  try {\n    statusEl.textContent = \"ping -> \" + await ping();\n  } catch (err) {\n    statusEl.textContent = \"Error: \" + err.message;\n  }\n});\n"
-    let main_src = "namespace ${pkg_name}\n\n@derive(std.Json, Eq, Show)\npub struct GreetArgs {\n    pub name: str\n}\n\n@derive(std.Json, Eq, Show)\npub struct GreetReply {\n    pub message: str\n}\n\n@derive(vasa.core.Api)\npub service AppApi {\n    /// Greets the desktop frontend via typed JSON IPC.\n    fn greet(args: GreetArgs) -> GreetReply;\n    /// Health-check IPC command.\n    fn ping() -> str;\n}\n\npub layer AppApi.Live: AppApi {\n    fn greet(args: GreetArgs) -> GreetReply {\n        GreetReply { message: \"Hello from Blood ($${args.name})!\" }\n    }\n    fn ping() -> str {\n        \"pong\"\n    }\n}\n\npub fn main() -> u8 {\n    let config = vasa.core.WindowConfig { title: \"${pkg_name}\", width: 960, height: 640 }\n    let assets = bundled_assets()\n    provide {\n        AppApi.Live,\n        AppApi.ApiRouter,\n        vasa.webkit.cabi.BridgeSys,\n        vasa.webkit.cabi.WebKitSys,\n        vasa.webkit.WebViewHost.GtkWebKit,\n        std.sys.SystemStdio,\n    } {\n        vasa.webkit.run_api(config, .Uri(\"vasa://localhost/index.html\"), assets) catch {\n            err => {\n                std.sys.Stdio.eprintln(vasa.core.Error.describe(err))\n                return 1u8\n            }\n        }\n    }\n    0u8\n}\n"
+    let main_src = "namespace ${pkg_name}\n\n@derive(std.Json, Eq, Show)\npub struct GreetArgs {\n    pub name: str\n}\n\n@derive(std.Json, Eq, Show)\npub struct GreetReply {\n    pub message: str\n}\n\n@derive(vasa.core.Api)\npub service AppApi {\n    /// Greets the desktop frontend via typed JSON IPC.\n    fn greet(args: GreetArgs) -> GreetReply;\n    /// Health-check IPC command.\n    fn ping() -> str;\n}\n\npub layer AppApi.Live: AppApi {\n    fn greet(args: GreetArgs) -> GreetReply {\n        GreetReply { message: \"Hello from Blood ($${args.name})!\" }\n    }\n    fn ping() -> str {\n        \"pong\"\n    }\n}\n\npub fn run_with_host(config: vasa.core.WindowConfig, assets: [vasa.core.StaticAsset]) -> u8 needs { vasa.runtime.WebViewHost, vasa.core.ApiRouter, std.sys.Stdio } {\n    vasa.runtime.run_api(config, .Uri(\"vasa://localhost/index.html\"), assets) catch {\n        err => {\n            std.sys.Stdio.eprintln(vasa.core.Error.describe(err))\n            return 1u8\n        }\n    }\n    0u8\n}\n\npub fn main() -> u8 {\n    let config = vasa.core.WindowConfig { title: \"${pkg_name}\", width: 960, height: 640 }\n    let assets = bundled_assets()\n    provide {\n        AppApi.Live,\n        AppApi.ApiRouter,\n        std.sys.SystemStdio,\n    } {\n        if std.os.target() is .Linux {\n            provide {\n                vasa.webkit.cabi.BridgeSys,\n                vasa.webkit.cabi.WebKitSys,\n                vasa.webkit.GtkWebKit,\n            } { run_with_host(config, assets) }\n        } else if std.os.target() is .MacOs {\n            provide {\n                vasa.wkwebview.cabi.WKBridgeSys,\n                vasa.wkwebview.WKWebView,\n            } { run_with_host(config, assets) }\n        } else {\n            provide {\n                vasa.webview2.cabi.WebView2Sys,\n                vasa.webview2.WebView2,\n            } { run_with_host(config, assets) }\n        }\n    }\n}\n"
 
     let pkg_path = std.path.join(args.dir, "package.blood")
     let html_path = std.path.join(ui_dir, "index.html")
@@ -269,18 +272,58 @@ priv fn run_probe(program: str, move args: Vec<str>) -> (bool, str) needs { std.
 
 pub fn run_doctor(args: DoctorArgs) -> u8 needs { std.sys.Process, std.sys.Stdio } {
     let (blood_ok, blood_ver) = run_probe("blood", move ["--version"])
-    let (wk_ok, wk_ver) = run_probe("pkg-config", move ["--modversion", "webkit2gtk-4.1"])
-    let (gtk_ok, gtk_ver) = run_probe("pkg-config", move ["--modversion", "gtk+-3.0"])
-    if !args.quiet {
-        let msg = "vasa doctor:\n  blood:         ${if blood_ok { blood_ver } else { "MISSING" }}\n  webkit2gtk-4.1:${if wk_ok { " ${wk_ver}" } else { " MISSING" }}\n  gtk+-3.0:      ${if gtk_ok { " ${gtk_ver}" } else { " MISSING" }}\n"
-        std.sys.Stdio.write_out(msg) catch {
-            std.sys.IoError { kind, .. } => {
-                std.sys.Stdio.eprintln("vasa: failed writing stdout: ${kind}")
-                return 1u8
+    if std.os.target() is .Linux {
+        let (wk_ok, wk_ver) = run_probe("pkg-config", move ["--modversion", "webkit2gtk-4.1"])
+        let (gtk_ok, gtk_ver) = run_probe("pkg-config", move ["--modversion", "gtk+-3.0"])
+        if !args.quiet {
+            let msg = "vasa doctor (linux):\n  blood:         ${if blood_ok { blood_ver } else { "MISSING" }}\n  webkit2gtk-4.1:${if wk_ok { " ${wk_ver}" } else { " MISSING" }}\n  gtk+-3.0:      ${if gtk_ok { " ${gtk_ver}" } else { " MISSING" }}\n"
+            std.sys.Stdio.write_out(msg) catch {
+                std.sys.IoError { kind, .. } => {
+                    std.sys.Stdio.eprintln("vasa: failed writing stdout: ${kind}")
+                    return 1u8
+                }
             }
         }
+        return if blood_ok && wk_ok && gtk_ok { 0u8 } else { 1u8 }
+    } else if std.os.target() is .MacOs {
+        let (sdk_ok, sdk_path) = run_probe("xcrun", move ["--show-sdk-path"])
+        let (cc_ok, cc_ver) = run_probe("clang", move ["--version"])
+        if !args.quiet {
+            let cc_first = if cc_ok {
+                let lines = cc_ver.lines()
+                if lines.len() > 0 { lines[0].clone() } else { cc_ver }
+            } else {
+                "MISSING"
+            }
+            let msg = "vasa doctor (macos):\n  blood:     ${if blood_ok { blood_ver } else { "MISSING" }}\n  apple sdk: ${if sdk_ok { sdk_path } else { "MISSING" }}\n  clang:     ${cc_first}\n"
+            std.sys.Stdio.write_out(msg) catch {
+                std.sys.IoError { kind, .. } => {
+                    std.sys.Stdio.eprintln("vasa: failed writing stdout: ${kind}")
+                    return 1u8
+                }
+            }
+        }
+        return if blood_ok && sdk_ok && cc_ok { 0u8 } else { 1u8 }
+    } else {
+        let (cc_ok, cc_ver) = run_probe("clang", move ["--version"])
+        let (loader_ok, loader_path) = run_probe("where", move ["WebView2Loader.dll"])
+        if !args.quiet {
+            let cc_first = if cc_ok {
+                let lines = cc_ver.lines()
+                if lines.len() > 0 { lines[0].clone() } else { cc_ver }
+            } else {
+                "MISSING"
+            }
+            let msg = "vasa doctor (windows):\n  blood:            ${if blood_ok { blood_ver } else { "MISSING" }}\n  clang:            ${cc_first}\n  WebView2Loader:   ${if loader_ok { loader_path } else { "NOT ON PATH (place beside .exe at runtime)" }}\n"
+            std.sys.Stdio.write_out(msg) catch {
+                std.sys.IoError { kind, .. } => {
+                    std.sys.Stdio.eprintln("vasa: failed writing stdout: ${kind}")
+                    return 1u8
+                }
+            }
+        }
+        return if blood_ok && cc_ok { 0u8 } else { 1u8 }
     }
-    if blood_ok && wk_ok && gtk_ok { 0u8 } else { 1u8 }
 }
 
 priv fn write_generated_file(path: str, content: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {

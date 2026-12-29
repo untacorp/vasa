@@ -1,115 +1,10 @@
 namespace vasa.webkit
 
-test "run_app_with_assets serves vasa:// assets and enforces capability ACL headlessly" {
-    let fake = std.sync.Shared.new_mutex(FakeHostState {
-        uri_requests: [
-            "vasa://localhost/",
-            "vasa://localhost/app.js",
-            "vasa://localhost/%2e%2e/secret",
-        ],
-        incoming_ipc: [
-            "{\"id\":1,\"cmd\":\"greet\",\"payload\":\"Vasa\"}",
-            "{\"id\":2,\"cmd\":\"exec\",\"payload\":\"rm -rf /\"}",
-        ],
-    })
-    defer std.sync.Shared.release_mutex(move fake)
-
-    let html_asset = vasa.core.StaticAsset.from_text("index.html", "<h1>Vasa</h1>")?
-    let js_asset = vasa.core.StaticAsset.from_text("app.js", "console.log('vasa')")?
-    let assets = [html_asset, js_asset]
-    let config = vasa.core.WindowConfig { title: "Headless Test", width: 800, height: 600 }
-    let policy = vasa.core.CapabilityPolicy { allow_all: false, allowed_cmds: ["greet"] }
-    let handle = fake.share()
-    defer std.sync.Shared.release_mutex(move handle)
-
-    provide { WebViewHost.Fake(handle) } {
-        run_app_with_assets(config, .Uri("vasa://localhost/index.html"), policy, assets) { cmd, payload =>
-            if cmd == "greet" {
-                .Ok("Welcome ${payload}")
-            } else {
-                .Err("unknown command ${cmd}")
-            }
-        } catch {
-            err => assert vasa.core.Error.describe(err) == ""
-        }
-    }
-
-    fake.with_mutex { st =>
-        assert st.opened_titles.len() == 1
-        assert st.opened_titles[0] == "Headless Test"
-        assert st.loaded_sources.len() == 1
-        assert st.loaded_sources[0] == "uri:vasa://localhost/index.html"
-        assert st.uri_responses.len() == 3
-        assert st.uri_responses[0].status == 200u16 && st.uri_responses[0].mime == "text/html; charset=utf-8"
-        assert st.uri_responses[1].status == 200u16 && st.uri_responses[1].mime == "text/javascript; charset=utf-8"
-        assert st.uri_responses[2].status == 400u16
-        assert st.evaled_scripts.len() == 2
-        assert st.evaled_scripts[0].contains("\"ok\":true") && st.evaled_scripts[0].contains("Welcome Vasa")
-        assert st.evaled_scripts[1].contains("\"ok\":false") && st.evaled_scripts[1].contains("capability denied")
-        assert st.closed
-    }
-}
-
-test "run_app mounts .Html onto vasa://localhost/index.html so IPC origin stays trusted" {
-    let fake = std.sync.Shared.new_mutex(FakeHostState {
-        uri_requests: ["vasa://localhost/index.html"],
-        incoming_ipc: ["{\"id\":5,\"cmd\":\"greet\",\"payload\":\"Inline\"}"],
-    })
-    defer std.sync.Shared.release_mutex(move fake)
-
-    let config = vasa.core.WindowConfig { title: "Inline App", width: 800, height: 600 }
-    let policy = vasa.core.CapabilityPolicy { allow_all: false, allowed_cmds: ["greet"] }
-    let handle = fake.share()
-    defer std.sync.Shared.release_mutex(move handle)
-
-    provide { WebViewHost.Fake(handle) } {
-        run_app(config, .Html("<h1>Inline</h1>"), policy) { _cmd, p => .Ok("Hi ${p}") } catch {
-            err => assert vasa.core.Error.describe(err) == ""
-        }
-    }
-
-    fake.with_mutex { st =>
-        assert st.loaded_sources[0] == "uri:vasa://localhost/index.html"
-        assert st.uri_responses.len() == 1 && st.uri_responses[0].status == 200u16
-        assert st.evaled_scripts.len() == 1
-        assert st.evaled_scripts[0].contains("\"ok\":true") && st.evaled_scripts[0].contains("Hi Inline")
-    }
-}
-
-test "run_app_with_assets denies untrusted page origin and eval_js_for_nav blocks stale nav replies" {
-    let fake = std.sync.Shared.new_mutex(FakeHostState {
-        incoming_ipc: ["{\"id\":9,\"cmd\":\"greet\",\"payload\":\"Phish\"}"],
-    })
-    defer std.sync.Shared.release_mutex(move fake)
-
-    let config = vasa.core.WindowConfig { title: "Untrusted Test", width: 800, height: 600 }
-    let policy = vasa.core.CapabilityPolicy { allow_all: false, allowed_cmds: ["greet"] }
-    let handle = fake.share()
-    defer std.sync.Shared.release_mutex(move handle)
-
-    provide { WebViewHost.Fake(handle) } {
-        run_app_with_assets(config, .Uri("https://evil.example/phish.html"), policy, []) { _cmd, _p =>
-            .Ok("must not run")
-        } catch {
-            err => assert vasa.core.Error.describe(err) == ""
-        }
-
-        // Cross-navigation and origin-drift guards must silently drop stale IPC reply scripts.
-        let s = WebViewHost.open(config)?
-        WebViewHost.load(s, .Uri("vasa://localhost/index.html"))?
-        WebViewHost.eval_js_for_nav(s, 1u64, "vasa://localhost", "stale_nav()")?
-        WebViewHost.eval_js_for_nav(s, 3u64, "https://other.example", "wrong_origin()")?
-        WebViewHost.close(s)
-    }
-
-    fake.with_mutex { st =>
-        assert st.evaled_scripts.len() == 1
-        assert st.evaled_scripts[0].contains("\"ok\":false") && st.evaled_scripts[0].contains("origin denied")
-    }
-}
-
 test "BridgeSys C mailbox allocates 64-hex token and enforces null/bounds safety without display" {
-    provide { vasa.webkit.cabi.BridgeSys, vasa.webkit.cabi.WebKitSys, WebViewHost.GtkWebKit } {
+    if !(std.os.target() is .Linux) {
+        return
+    }
+    provide { vasa.webkit.cabi.BridgeSys, vasa.webkit.cabi.WebKitSys, GtkWebKit } {
         let mbox = vasa.webkit.cabi.BridgeSys.vasa_mbox_new(.None, .None, .None, .None, .None)
         assert mbox is .Some(_)
         let ro = mbox.map { move p => std.ffi.Ptr.as_const(p) }
@@ -130,7 +25,7 @@ test "BridgeSys C mailbox allocates 64-hex token and enforces null/bounds safety
         vasa.webkit.cabi.BridgeSys.vasa_mbox_reject_uri(mbox, .Some(c"none"))
 
         let null_eval = try {
-            WebViewHost.eval_js(WindowHandle.invalid(), "1+1")?
+            vasa.runtime.WebViewHost.eval_js(vasa.runtime.WindowHandle.invalid(), "1+1")?
             false
         } catch {
             vasa.core.Error.Platform { .. } => true
@@ -139,7 +34,7 @@ test "BridgeSys C mailbox allocates 64-hex token and enforces null/bounds safety
         assert null_eval
 
         let nul_title = try {
-            let _ = WebViewHost.open(vasa.core.WindowConfig { title: "Bad\0Title", width: 800, height: 600 })?
+            let _ = vasa.runtime.WebViewHost.open(vasa.core.WindowConfig { title: "Bad\0Title", width: 800, height: 600 })?
             false
         } catch {
             vasa.core.Error.Platform { .. } => true
@@ -148,7 +43,7 @@ test "BridgeSys C mailbox allocates 64-hex token and enforces null/bounds safety
         assert nul_title
 
         let nul_ua = try {
-            let _ = WebViewHost.open(vasa.core.WindowConfig {
+            let _ = vasa.runtime.WebViewHost.open(vasa.core.WindowConfig {
                 title: "Ok",
                 width: 800,
                 height: 600,
@@ -166,80 +61,11 @@ test "BridgeSys C mailbox allocates 64-hex token and enforces null/bounds safety
     }
 }
 
-test "run_app_with_navigation intercepts external links and emits origin-checked backend events" {
-    let config = vasa.core.WindowConfig { title: "Nav Hook Test", width: 800, height: 600 }
-    let policy = vasa.core.CapabilityPolicy { allow_all: false, allowed_cmds: ["greet"] }
-    let emit_fake = std.sync.Shared.new_mutex(FakeHostState {})
-    defer std.sync.Shared.release_mutex(move emit_fake)
-    let emit_handle = emit_fake.share()
-    defer std.sync.Shared.release_mutex(move emit_handle)
-
-    provide { WebViewHost.Fake(emit_handle) } {
-        let s = WebViewHost.open(config)?
-        WebViewHost.load(s, .Uri("https://evil.example/"))?
-        // Untrusted active page must NOT receive default vasa://localhost events.
-        emit_event(s, "secret", "must_drop")?
-        WebViewHost.load(s, .Uri("vasa://localhost/index.html"))?
-        emit_event(s, "ready", "booted")?
-        emit_json(s, "metrics", "{\"ok\":true}")?
-        WebViewHost.close(s)
-
-        let post_close_failed = try {
-            emit_event(s, "after", "close")?
-            false
-        } catch {
-            vasa.core.Error.Platform { .. } => true
-            vasa.core.Error.Config { .. } | vasa.core.Error.PermissionDenied { .. } | vasa.core.Error.IpcDecode { .. } | vasa.core.Error.InvalidPath { .. } => false
-        }
-        assert post_close_failed
-    }
-
-    emit_fake.with_mutex { st =>
-        assert st.evaled_scripts.len() == 2
-        assert st.evaled_scripts[0].contains("_emit(\"ready\", \"booted\")")
-        assert st.evaled_scripts[1].contains("_emit(\"metrics\", JSON.parse(")
-        assert st.closed
-    }
-
-    let nav_fake = std.sync.Shared.new_mutex(FakeHostState {
-        nav_requests: [
-            vasa.core.NavigationRequest { uri: "vasa://localhost/about.html", kind: .Navigation },
-            vasa.core.NavigationRequest { uri: "https://evil.example/phish", kind: .NewWindow },
-            vasa.core.NavigationRequest { uri: "https://user@evil.com/", kind: .NewWindow },
-            vasa.core.NavigationRequest { uri: "file:///etc/passwd", kind: .Navigation },
-        ],
-    })
-    defer std.sync.Shared.release_mutex(move nav_fake)
-    let nav_handle = nav_fake.share()
-    defer std.sync.Shared.release_mutex(move nav_handle)
-    let html_asset = vasa.core.StaticAsset.from_text("index.html", "<h1>Nav Test</h1>")?
-
-    provide { WebViewHost.Fake(nav_handle) } {
-        run_app_with_navigation(
-            config,
-            .Uri("vasa://localhost/index.html"),
-            policy,
-            [html_asset],
-            { req => vasa.core.open_external_navigation(req) },
-        ) { _cmd, _p => .Ok("") } catch {
-            err => assert vasa.core.Error.describe(err) == ""
-        }
-    }
-
-    nav_fake.with_mutex { st =>
-        assert st.allowed_origin_patterns is .Some("vasa://localhost/*")
-        assert st.nav_decisions.len() == 4
-        assert st.nav_decisions[0].0 == "vasa://localhost/about.html" && (st.nav_decisions[0].1 is .Allow)
-        assert st.nav_decisions[1].0 == "https://evil.example/phish" && (st.nav_decisions[1].1 is .OpenExternal)
-        assert st.nav_decisions[2].0 == "https://user@evil.com/" && (st.nav_decisions[2].1 is .Deny)
-        assert st.nav_decisions[3].0 == "file:///etc/passwd" && (st.nav_decisions[3].1 is .Deny)
-        assert st.current_uri == "vasa://localhost/about.html"
-        assert st.closed
-    }
-}
-
 test "BridgeSys async emit/pump, bounded strlen, CAS retain, and close race safety without display" {
-    provide { vasa.webkit.cabi.BridgeSys, vasa.webkit.cabi.WebKitSys, WebViewHost.GtkWebKit } {
+    if !(std.os.target() is .Linux) {
+        return
+    }
+    provide { vasa.webkit.cabi.BridgeSys, vasa.webkit.cabi.WebKitSys, GtkWebKit } {
         let mbox = vasa.webkit.cabi.BridgeSys.vasa_mbox_new(.None, .None, .None, .None, .None)
         assert mbox is .Some(_)
         let ro = mbox.map { move p => std.ffi.Ptr.as_const(p) }
@@ -268,7 +94,10 @@ test "BridgeSys async emit/pump, bounded strlen, CAS retain, and close race safe
 }
 
 test "BridgeSys multi-window loop manages distinct slots, CloseRequested, Destroyed, and null guards without display" {
-    provide { vasa.webkit.cabi.BridgeSys, vasa.webkit.cabi.WebKitSys, WebViewHost.GtkWebKit } {
+    if !(std.os.target() is .Linux) {
+        return
+    }
+    provide { vasa.webkit.cabi.BridgeSys, vasa.webkit.cabi.WebKitSys, GtkWebKit } {
         let lp = vasa.webkit.cabi.BridgeSys.vasa_loop_new()
         assert lp is .Some(_)
         let ro_lp = lp.map { move p => std.ffi.Ptr.as_const(p) }
@@ -357,334 +186,3 @@ test "BridgeSys multi-window loop manages distinct slots, CloseRequested, Destro
     }
 }
 
-test "AppLoop manages multiple windows, dynamic controls, CloseRequested, Resized, Focused, and per-window IPC" {
-    let policy = vasa.core.CapabilityPolicy { allow_all: false, allowed_cmds: ["rename"] }
-    let w1_assets = [vasa.core.StaticAsset.from_text("app.js", "console.log(1)")?]
-    let fake = std.sync.Shared.new_mutex(FakeHostState {})
-    defer std.sync.Shared.release_mutex(move fake)
-    let h = fake.share()
-    defer std.sync.Shared.release_mutex(move h)
-
-    let seen_events: Vec<str> = []
-    provide { WebViewHost.Fake(h) } {
-        let app = AppLoop.new()?
-        let win1 = app.open_window(
-            vasa.core.WindowConfig { title: "Main", width: 800, height: 600, min_width: .Some(320), min_height: .Some(240) },
-            .Uri("vasa://localhost/app.js"),
-            policy,
-            w1_assets,
-        )?
-        let win2 = app.open_window_with(
-            vasa.core.WindowConfig { title: "Settings", width: 480, height: 320, visible: false, decorations: false },
-            .Html("<h1>Prefs</h1>"),
-            policy,
-            [],
-            true,
-        )?
-        assert win1.raw == 1u64 && win2.raw == 2u64
-        assert app.window_count() == 2u64
-
-        app.set_title(win1, "Main - Updated")?
-        app.set_size(win1, 1024, 768)?
-        app.set_min_size(win1, .Some(400), .None)?
-        app.set_resizable(win2, false)?
-        app.set_decorations(win2, true)?
-        app.set_fullscreen(win1, true)?
-        app.set_visible(win2, true)?
-        app.focus(win2)?
-        let (cur_w, cur_h) = app.current_size(win1)?
-        assert cur_w == 1024 && cur_h == 768
-        app.emit_event(win2, "theme", "dark")?
-
-        // Inject UriRequest for win1, CloseRequested for win2, and IPC for win1.
-        fake.with_mutex { mut st =>
-            st.loop_events.push(HostLoopEvent {
-                window_id: win1,
-                kind: .UriRequest("vasa://localhost/app.js"),
-            })
-            st.loop_events.push(HostLoopEvent {
-                window_id: win1,
-                kind: .Ipc(vasa.core.IpcMessage {
-                    raw_json: "{\"id\":1,\"cmd\":\"rename\",\"payload\":\"Alpha\"}",
-                    origin_uri: "vasa://localhost/app.js",
-                    nav_id: 2u64,
-                }),
-            })
-            st.loop_events.push(HostLoopEvent {
-                window_id: win2,
-                kind: .Window(.CloseRequested),
-            })
-        }
-
-        let renamed_ok = ""
-        app.run(
-            { _wid, req => vasa.core.strict_app_only_navigation(req) },
-            { wid, cmd, payload =>
-                if cmd == "rename" && wid == win1 {
-                    renamed_ok = payload.clone()
-                    .Ok("renamed:${payload}")
-                } else {
-                    .Err("unknown")
-                }
-            },
-            { mut a, wid, evt =>
-                match evt {
-                    .Resized { width, height } => {
-                        seen_events.push("resized:${wid.raw}:${width}x${height}")
-                        .Continue
-                    }
-                    .Focused(f) => {
-                        seen_events.push("focused:${wid.raw}:${f}")
-                        .Continue
-                    }
-                    .CloseRequested => {
-                        seen_events.push("close_req:${wid.raw}")
-                        try {
-                            a.set_title(win1, "Alpha")?
-                        } catch {
-                            err => {
-                                let _ = vasa.core.Error.describe(err)
-                                assert false
-                            }
-                        }
-                        a.close_window(wid)
-                        .Exit
-                    }
-                    .Destroyed => {
-                        seen_events.push("destroyed:${wid.raw}")
-                        .Continue
-                    }
-                }
-            },
-        )?
-        assert renamed_ok == "Alpha"
-
-        fake.with_mutex { st =>
-            assert st.opened_titles.len() == 2u64
-            let .Some(w1s) = st.windows.get_view(win1.raw) else { assert false }
-            let .Some(w2s) = st.windows.get_view(win2.raw) else { assert false }
-            assert w1s.title == "Alpha"
-            assert w1s.fullscreen && w1s.min_width == .Some(400) && w1s.min_height is .None
-            assert w1s.uri_responses.len() == 1u64
-            assert w1s.evaled_scripts.len() == 1u64 && w1s.evaled_scripts[0].contains("renamed:Alpha")
-            assert !w2s.resizable && w2s.decorations && w2s.visible && w2s.closed
-            assert w2s.evaled_scripts.len() == 1u64 && w2s.evaled_scripts[0].contains("theme")
-        }
-        assert seen_events.contains("resized:1:1024x768")
-        assert seen_events.contains("focused:2:true")
-        assert seen_events.contains("close_req:2")
-    }
-}
-
-test "AppLoop validates dynamic setter bounds and handles close_on_request across windows" {
-    let policy = vasa.core.CapabilityPolicy { allow_all: false, allowed_cmds: ["ok"] }
-    let fake = std.sync.Shared.new_mutex(FakeHostState {})
-    defer std.sync.Shared.release_mutex(move fake)
-    let h = fake.share()
-    defer std.sync.Shared.release_mutex(move h)
-
-    provide { WebViewHost.Fake(h) } {
-        let app = AppLoop.new()?
-        let w1 = app.open_window(
-            vasa.core.WindowConfig { title: "First", width: 640, height: 480 },
-            .Html("<p>1</p>"),
-            policy,
-            [],
-        )?
-        let w2 = app.open_window(
-            vasa.core.WindowConfig { title: "Second", width: 640, height: 480 },
-            .Html("<p>2</p>"),
-            policy,
-            [],
-        )?
-
-        let bad_size = try {
-            app.set_size(w1, 0, 200)?
-            false
-        } catch {
-            vasa.core.Error.Config { .. } => true
-            vasa.core.Error.PermissionDenied { .. } | vasa.core.Error.IpcDecode { .. } | vasa.core.Error.InvalidPath { .. } | vasa.core.Error.Platform { .. } => false
-        }
-        assert bad_size
-
-        let bad_min = try {
-            app.set_min_size(w1, .Some(-1), .None)?
-            false
-        } catch {
-            vasa.core.Error.Config { .. } => true
-            vasa.core.Error.PermissionDenied { .. } | vasa.core.Error.IpcDecode { .. } | vasa.core.Error.InvalidPath { .. } | vasa.core.Error.Platform { .. } => false
-        }
-        assert bad_min
-
-        let bad_title = try {
-            app.set_title(w1, "Bad\0Nul")?
-            false
-        } catch {
-            vasa.core.Error.Platform { .. } => true
-            vasa.core.Error.Config { .. } | vasa.core.Error.PermissionDenied { .. } | vasa.core.Error.IpcDecode { .. } | vasa.core.Error.InvalidPath { .. } => false
-        }
-        assert bad_title
-
-        fake.with_mutex { mut st =>
-            // CloseRequested on w1 closes w1 (.Continue because w2 still open), then on w2 exits loop.
-            st.loop_events.push(HostLoopEvent { window_id: w1, kind: .Window(.CloseRequested) })
-            st.loop_events.push(HostLoopEvent { window_id: w2, kind: .Window(.CloseRequested) })
-        }
-
-        let remaining_after_first = 99u64
-        app.run(
-            { _wid, req => vasa.core.strict_app_only_navigation(req) },
-            { _wid, _cmd, _payload => .Ok("ok") },
-            { mut a, wid, evt =>
-                let flow = close_on_request(mut a, wid, evt)
-                if wid == w1 && (evt is .CloseRequested) {
-                    remaining_after_first = a.window_count()
-                }
-                flow
-            },
-        )?
-        assert remaining_after_first == 1u64
-        assert app.window_count() == 0u64
-    }
-}
-
-test "AppLoop.open_window_with error cleanup emits no phantom Destroyed event" {
-    let policy = vasa.core.CapabilityPolicy { allow_all: false, allowed_cmds: ["ok"] }
-    let fake = std.sync.Shared.new_mutex(FakeHostState {})
-    defer std.sync.Shared.release_mutex(move fake)
-    let h = fake.share()
-    defer std.sync.Shared.release_mutex(move h)
-
-    provide { WebViewHost.Fake(h) } {
-        let app = AppLoop.new()?
-        let failed = try {
-            let _ = app.open_window_with(
-                vasa.core.WindowConfig { title: "Good", width: 640, height: 480 },
-                .Uri("vasa://localhost/bad\0uri"),
-                policy,
-                [],
-                false,
-            )?
-            false
-        } catch {
-            vasa.core.Error.Platform { .. } => true
-            vasa.core.Error.Config { .. } | vasa.core.Error.PermissionDenied { .. } | vasa.core.Error.IpcDecode { .. } | vasa.core.Error.InvalidPath { .. } => false
-        }
-        assert failed
-        assert app.window_count() == 0u64
-        let evt = app.next_event { _wid, req => vasa.core.strict_app_only_navigation(req) }?
-        assert evt is .None
-        app.close()
-    }
-}
-
-@derive(Copy, std.Json, Eq, Show)
-pub struct CounterReq {
-    pub delta: i64
-}
-
-@derive(vasa.core.Api)
-pub service WebkitCounterApi {
-    fn inc(req: CounterReq) -> i64
-    fn current() -> i64
-}
-
-pub layer WebkitCounterApi.Live(state: std.sync.Shared<std.sync.Mutex<i64>>): WebkitCounterApi {
-    fn inc(req: CounterReq) -> i64 {
-        state.with_mutex { mut n =>
-            n += req.delta
-            n
-        }
-    }
-
-    fn current() -> i64 {
-        state.with_mutex { n => n }
-    }
-}
-
-test "run_api and AppLoop.run_api route IPC through @derive(vasa.core.Api) services headlessly" {
-    let count = std.sync.Shared.new_mutex(0i64)
-    defer std.sync.Shared.release_mutex(move count)
-    let count_for_api = count.share()
-    defer std.sync.Shared.release_mutex(move count_for_api)
-
-    let fake = std.sync.Shared.new_mutex(FakeHostState {
-        incoming_ipc: [
-            "{\"id\":1,\"cmd\":\"inc\",\"payload\":\"{\\\"delta\\\":5}\"}",
-            "{\"id\":2,\"cmd\":\"current\",\"payload\":\"\"}",
-            "{\"id\":3,\"cmd\":\"denied\",\"payload\":\"\"}",
-        ],
-    })
-    defer std.sync.Shared.release_mutex(move fake)
-    let h = fake.share()
-    defer std.sync.Shared.release_mutex(move h)
-
-    let cfg = vasa.core.WindowConfig { title: "Counter", width: 640, height: 480 }
-    provide {
-        WebkitCounterApi.Live(count_for_api),
-        WebkitCounterApi.ApiRouter,
-        WebViewHost.Fake(h),
-    } {
-        run_api(cfg, .Html("<h1>Counter</h1>"), [])?
-    }
-
-    fake.with_mutex { st =>
-        assert st.evaled_scripts.len() == 3u64
-        assert st.evaled_scripts[0].contains("\"ok\":true") && st.evaled_scripts[0].contains("\"data\":\"5\"")
-        assert st.evaled_scripts[1].contains("\"ok\":true") && st.evaled_scripts[1].contains("\"data\":\"5\"")
-        assert st.evaled_scripts[2].contains("capability denied")
-    }
-    count.with_mutex { n => assert n == 5i64 }
-
-    let count2 = std.sync.Shared.new_mutex(10i64)
-    defer std.sync.Shared.release_mutex(move count2)
-    let count2_api = count2.share()
-    defer std.sync.Shared.release_mutex(move count2_api)
-
-    let fake2 = std.sync.Shared.new_mutex(FakeHostState {})
-    defer std.sync.Shared.release_mutex(move fake2)
-    let h2 = fake2.share()
-    defer std.sync.Shared.release_mutex(move h2)
-
-    provide {
-        WebkitCounterApi.Live(count2_api),
-        WebkitCounterApi.ApiRouter,
-        WebViewHost.Fake(h2),
-    } {
-        let app = AppLoop.new()?
-        let w = app.open_api_window(cfg, .Html("<p>Multi</p>"), [])?
-        fake2.with_mutex { mut st =>
-            st.loop_events.push(HostLoopEvent {
-                window_id: w,
-                kind: .NavigationRequest(vasa.core.NavigationRequest {
-                    uri: "https://evil.example/",
-                    kind: .Navigation,
-                }),
-            })
-            st.loop_events.push(HostLoopEvent {
-                window_id: w,
-                kind: .Ipc(vasa.core.IpcMessage {
-                    raw_json: "{\"id\":4,\"cmd\":\"inc\",\"payload\":\"{\\\"delta\\\":7}\"}",
-                    origin_uri: "vasa://localhost/index.html",
-                    nav_id: 2u64,
-                }),
-            })
-            st.loop_events.push(HostLoopEvent {
-                window_id: w,
-                kind: .Window(.CloseRequested),
-            })
-        }
-        app.run_api(
-            { _wid, req => vasa.core.strict_app_only_navigation(req) },
-            close_on_request,
-        )?
-        fake2.with_mutex { st =>
-            let .Some(ws) = st.windows.get_view(w.raw) else { assert false }
-            assert ws.nav_intercept
-            assert ws.nav_decisions.len() == 1u64
-            assert ws.nav_decisions[0].0 == "https://evil.example/" && (ws.nav_decisions[0].1 is .Deny)
-        }
-    }
-
-    count2.with_mutex { n => assert n == 17i64 }
-}

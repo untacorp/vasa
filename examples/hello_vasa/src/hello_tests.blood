@@ -1,7 +1,7 @@
 namespace hello_vasa
 
 test "hello_vasa routes derived commands and vasa:// assets headlessly" {
-    let fake = std.sync.Shared.new_mutex(vasa.webkit.FakeHostState {
+    let fake = std.sync.Shared.new_mutex(vasa.runtime.FakeHostState {
         uri_requests: [
             "vasa://localhost/index.html",
             "vasa://localhost/style.css",
@@ -23,7 +23,7 @@ test "hello_vasa routes derived commands and vasa:// assets headlessly" {
     provide {
         HelloApi.Live,
         HelloApi.ApiRouter,
-        vasa.webkit.WebViewHost.Fake(h),
+        vasa.runtime.WebViewHost.Fake(h),
         std.sys.SystemStdio,
     } {
         let rc = run_with_host(config)
@@ -48,7 +48,7 @@ test "hello_vasa routes derived commands and vasa:// assets headlessly" {
 }
 
 test "hello_vasa router blocks IPC from untrusted page origins" {
-    let fake = std.sync.Shared.new_mutex(vasa.webkit.FakeHostState {
+    let fake = std.sync.Shared.new_mutex(vasa.runtime.FakeHostState {
         incoming_ipc: [
             "{\"id\":13,\"cmd\":\"greet\",\"payload\":\"{\\\"name\\\":\\\"Spoof\\\"}\"}",
         ],
@@ -62,9 +62,9 @@ test "hello_vasa router blocks IPC from untrusted page origins" {
     provide {
         HelloApi.Live,
         HelloApi.ApiRouter,
-        vasa.webkit.WebViewHost.Fake(h),
+        vasa.runtime.WebViewHost.Fake(h),
     } {
-        vasa.webkit.run_api(config, .Uri("https://evil.example/"), assets)?
+        vasa.runtime.run_api(config, .Uri("https://evil.example/"), assets)?
     }
 
     fake.with_mutex { st =>

@@ -44,6 +44,7 @@ pub struct WebKitUserScriptInjectionTime {
 pub const WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START: WebKitUserScriptInjectionTime = WebKitUserScriptInjectionTime { raw: 0 }
 
 pub extern service BridgeSys {
+    @target(os: "linux")
     fn vasa_mbox_new(
         window: Option<std.ffi.MutPtr<()>>,
         vbox: Option<std.ffi.MutPtr<()>>,
@@ -51,8 +52,11 @@ pub extern service BridgeSys {
         web_context: Option<std.ffi.MutPtr<()>>,
         ucm: Option<std.ffi.MutPtr<()>>,
     ) -> Option<std.ffi.MutPtr<()>> = "vasa_mbox_new"
+    @target(os: "linux")
     fn vasa_mbox_retain(mbox: Option<std.ffi.MutPtr<()>>) = "vasa_mbox_retain"
+    @target(os: "linux")
     fn vasa_mbox_release_ref(mbox: Option<std.ffi.MutPtr<()>>) = "vasa_mbox_release_ref"
+    @target(os: "linux")
     fn vasa_mbox_set_signals(
         mbox: Option<std.ffi.MutPtr<()>>,
         destroy_id: std.ffi.CULong,
@@ -61,6 +65,7 @@ pub extern service BridgeSys {
         msg_id: std.ffi.CULong,
         policy_id: std.ffi.CULong,
     ) = "vasa_mbox_set_signals"
+    @target(os: "linux")
     fn vasa_mbox_set_window_signals(
         mbox: Option<std.ffi.MutPtr<()>>,
         delete_id: std.ffi.CULong,
@@ -68,100 +73,134 @@ pub extern service BridgeSys {
         focus_in_id: std.ffi.CULong,
         focus_out_id: std.ffi.CULong,
     ) = "vasa_mbox_set_window_signals"
+    @target(os: "linux")
     fn vasa_mbox_set_intercept_close(
         mbox: Option<std.ffi.MutPtr<()>>,
         enabled: i32,
     ) = "vasa_mbox_set_intercept_close"
+    @target(os: "linux")
     fn vasa_handle_register(mbox: Option<std.ffi.MutPtr<()>>) -> u64 = "vasa_handle_register"
+    @target(os: "linux")
     fn vasa_handle_mbox(handle_id: u64) -> Option<std.ffi.MutPtr<()>> = "vasa_handle_mbox"
+    @target(os: "linux")
     fn vasa_handle_closed(handle_id: u64) -> i32 = "vasa_handle_closed"
+    @target(os: "linux")
     fn vasa_handle_close(handle_id: u64) = "vasa_handle_close"
+    @target(os: "linux")
     fn vasa_mbox_set_title(
         mbox: Option<std.ffi.MutPtr<()>>,
         title: Option<std.ffi.CStr>,
     ) = "vasa_mbox_set_title"
+    @target(os: "linux")
     fn vasa_mbox_set_size(
         mbox: Option<std.ffi.MutPtr<()>>,
         width: i32,
         height: i32,
     ) = "vasa_mbox_set_size"
+    @target(os: "linux")
     fn vasa_mbox_set_min_size(
         mbox: Option<std.ffi.MutPtr<()>>,
         min_width: i32,
         min_height: i32,
     ) = "vasa_mbox_set_min_size"
+    @target(os: "linux")
     fn vasa_mbox_set_resizable(
         mbox: Option<std.ffi.MutPtr<()>>,
         resizable: i32,
     ) = "vasa_mbox_set_resizable"
+    @target(os: "linux")
     fn vasa_mbox_set_decorations(
         mbox: Option<std.ffi.MutPtr<()>>,
         decorations: i32,
     ) = "vasa_mbox_set_decorations"
+    @target(os: "linux")
     fn vasa_mbox_set_fullscreen(
         mbox: Option<std.ffi.MutPtr<()>>,
         fullscreen: i32,
     ) = "vasa_mbox_set_fullscreen"
+    @target(os: "linux")
     fn vasa_mbox_set_visible(
         mbox: Option<std.ffi.MutPtr<()>>,
         visible: i32,
     ) = "vasa_mbox_set_visible"
+    @target(os: "linux")
     fn vasa_mbox_focus(mbox: Option<std.ffi.MutPtr<()>>) = "vasa_mbox_focus"
+    @target(os: "linux")
     fn vasa_mbox_get_size(
         mbox: Option<std.ffi.Ptr<()>>,
         @ptr mut out_w: [i32],
         @ptr mut out_h: [i32],
     ) -> i32 = "vasa_mbox_get_size"
+    @target(os: "linux")
     fn vasa_mbox_set_init_script(
         mbox: Option<std.ffi.MutPtr<()>>,
         script: Option<std.ffi.CStr>,
         allow_patterns_nl: Option<std.ffi.CStr>,
     ) -> i32 = "vasa_mbox_set_init_script"
+    @target(os: "linux")
     fn vasa_mbox_free(mbox: Option<std.ffi.MutPtr<()>>) = "vasa_mbox_free"
 
+    @target(os: "linux")
     fn vasa_mbox_set_nav_intercept(mbox: Option<std.ffi.MutPtr<()>>, enabled: i32) = "vasa_mbox_set_nav_intercept"
+    @target(os: "linux")
     fn vasa_mbox_peek_nav_len(mbox: Option<std.ffi.Ptr<()>>) -> i32 = "vasa_mbox_peek_nav_len"
+    @target(os: "linux")
     fn vasa_mbox_peek_nav_kind(mbox: Option<std.ffi.Ptr<()>>) -> i32 = "vasa_mbox_peek_nav_kind"
+    @target(os: "linux")
     fn vasa_mbox_peek_nav_into(
         mbox: Option<std.ffi.Ptr<()>>,
         @ptr mut out: [u8],
         cap: u64,
     ) -> i32 = "vasa_mbox_peek_nav_into"
+    @target(os: "linux")
     fn vasa_mbox_resolve_nav(mbox: Option<std.ffi.MutPtr<()>>, decision_code: i32) = "vasa_mbox_resolve_nav"
 
+    @target(os: "linux")
     fn vasa_mbox_copy_token(
         mbox: Option<std.ffi.Ptr<()>>,
         @ptr mut out: [u8],
         cap: u64,
     ) -> i32 = "vasa_mbox_copy_token"
+    @target(os: "linux")
     fn vasa_mbox_webview(mbox: Option<std.ffi.MutPtr<()>>) -> Option<std.ffi.MutPtr<()>> = "vasa_mbox_webview"
+    @target(os: "linux")
     fn vasa_mbox_closed(mbox: Option<std.ffi.Ptr<()>>) -> i32 = "vasa_mbox_closed"
+    @target(os: "linux")
     fn vasa_mbox_current_uri_len(mbox: Option<std.ffi.Ptr<()>>) -> i32 = "vasa_mbox_current_uri_len"
+    @target(os: "linux")
     fn vasa_mbox_copy_current_uri(
         mbox: Option<std.ffi.Ptr<()>>,
         @ptr mut out: [u8],
         cap: u64,
     ) -> i32 = "vasa_mbox_copy_current_uri"
 
+    @target(os: "linux")
     fn vasa_mbox_peek_len(mbox: Option<std.ffi.Ptr<()>>) -> i32 = "vasa_mbox_peek_len"
+    @target(os: "linux")
     fn vasa_mbox_peek_nav_id(mbox: Option<std.ffi.Ptr<()>>) -> u64 = "vasa_mbox_peek_nav_id"
+    @target(os: "linux")
     fn vasa_mbox_peek_origin_len(mbox: Option<std.ffi.Ptr<()>>) -> i32 = "vasa_mbox_peek_origin_len"
+    @target(os: "linux")
     fn vasa_mbox_copy_origin(
         mbox: Option<std.ffi.Ptr<()>>,
         @ptr mut out: [u8],
         cap: u64,
     ) -> i32 = "vasa_mbox_copy_origin"
+    @target(os: "linux")
     fn vasa_mbox_pop_into(
         mbox: Option<std.ffi.MutPtr<()>>,
         @ptr mut out: [u8],
         cap: u64,
     ) -> i32 = "vasa_mbox_pop_into"
+    @target(os: "linux")
     fn vasa_mbox_peek_uri_len(mbox: Option<std.ffi.Ptr<()>>) -> i32 = "vasa_mbox_peek_uri_len"
+    @target(os: "linux")
     fn vasa_mbox_peek_uri_into(
         mbox: Option<std.ffi.Ptr<()>>,
         @ptr mut out: [u8],
         cap: u64,
     ) -> i32 = "vasa_mbox_peek_uri_into"
+    @target(os: "linux")
     fn vasa_mbox_reply_uri(
         mbox: Option<std.ffi.MutPtr<()>>,
         status: u16,
@@ -169,50 +208,65 @@ pub extern service BridgeSys {
         @ptr body: [u8],
         len: u64,
     ) = "vasa_mbox_reply_uri"
+    @target(os: "linux")
     fn vasa_mbox_reject_uri(
         mbox: Option<std.ffi.MutPtr<()>>,
         message: Option<std.ffi.CStr>,
     ) = "vasa_mbox_reject_uri"
 
+    @target(os: "linux")
     fn vasa_mbox_eval_js(
         mbox: Option<std.ffi.MutPtr<()>>,
         script: Option<std.ffi.CStr>,
         len: u64,
     ) = "vasa_mbox_eval_js"
+    @target(os: "linux")
     fn vasa_mbox_eval_js_for_nav(
         mbox: Option<std.ffi.MutPtr<()>>,
         expected_nav_id: u64,
         script: Option<std.ffi.CStr>,
         len: u64,
     ) = "vasa_mbox_eval_js_for_nav"
+    @target(os: "linux")
     fn vasa_mbox_emit_js_async(
         mbox: Option<std.ffi.MutPtr<()>>,
         script: Option<std.ffi.CStr>,
         len: u64,
     ) -> i32 = "vasa_mbox_emit_js_async"
+    @target(os: "linux")
     fn vasa_mbox_request_close_async(mbox: Option<std.ffi.MutPtr<()>>) = "vasa_mbox_request_close_async"
+    @target(os: "linux")
     fn vasa_mbox_pump_async(mbox: Option<std.ffi.MutPtr<()>>) -> i32 = "vasa_mbox_pump_async"
 
+    @target(os: "linux")
     fn vasa_loop_new() -> Option<std.ffi.MutPtr<()>> = "vasa_loop_new"
+    @target(os: "linux")
     fn vasa_loop_free(loop_ptr: Option<std.ffi.MutPtr<()>>) = "vasa_loop_free"
+    @target(os: "linux")
     fn vasa_loop_attach(
         loop_ptr: Option<std.ffi.MutPtr<()>>,
         mbox: Option<std.ffi.MutPtr<()>>,
     ) -> u64 = "vasa_loop_attach"
+    @target(os: "linux")
     fn vasa_loop_window_mbox(
         loop_ptr: Option<std.ffi.MutPtr<()>>,
         window_id: u64,
     ) -> Option<std.ffi.MutPtr<()>> = "vasa_loop_window_mbox"
+    @target(os: "linux")
     fn vasa_loop_close_window(
         loop_ptr: Option<std.ffi.MutPtr<()>>,
         window_id: u64,
     ) -> i32 = "vasa_loop_close_window"
+    @target(os: "linux")
     fn vasa_loop_discard_window(
         loop_ptr: Option<std.ffi.MutPtr<()>>,
         window_id: u64,
     ) -> i32 = "vasa_loop_discard_window"
+    @target(os: "linux")
     fn vasa_loop_window_count(loop_ptr: Option<std.ffi.Ptr<()>>) -> u64 = "vasa_loop_window_count"
+    @target(os: "linux")
     fn vasa_loop_pump_async(loop_ptr: Option<std.ffi.MutPtr<()>>) -> i32 = "vasa_loop_pump_async"
+    @target(os: "linux")
     fn vasa_loop_poll_evt(
         loop_ptr: Option<std.ffi.MutPtr<()>>,
         @ptr mut out_window_id: [u64],
@@ -221,41 +275,64 @@ pub extern service BridgeSys {
         @ptr mut out_arg1: [i32],
     ) -> i32 = "vasa_loop_poll_evt"
 
+    @target(os: "linux")
     fn vasa_window_destroy_cb() -> Option<std.ffi.CFn<fn()>> = "vasa_window_destroy_cb"
+    @target(os: "linux")
     fn vasa_delete_event_cb() -> Option<std.ffi.CFn<fn()>> = "vasa_delete_event_cb"
+    @target(os: "linux")
     fn vasa_size_allocate_cb() -> Option<std.ffi.CFn<fn()>> = "vasa_size_allocate_cb"
+    @target(os: "linux")
     fn vasa_focus_in_cb() -> Option<std.ffi.CFn<fn()>> = "vasa_focus_in_cb"
+    @target(os: "linux")
     fn vasa_focus_out_cb() -> Option<std.ffi.CFn<fn()>> = "vasa_focus_out_cb"
+    @target(os: "linux")
     fn vasa_script_message_cb() -> Option<std.ffi.CFn<fn()>> = "vasa_script_message_cb"
+    @target(os: "linux")
     fn vasa_uri_scheme_cb() -> Option<std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, Option<std.ffi.MutPtr<()>>)>> = "vasa_uri_scheme_cb"
+    @target(os: "linux")
     fn vasa_load_changed_cb() -> Option<std.ffi.CFn<fn()>> = "vasa_load_changed_cb"
+    @target(os: "linux")
     fn vasa_load_failed_cb() -> Option<std.ffi.CFn<fn()>> = "vasa_load_failed_cb"
+    @target(os: "linux")
     fn vasa_decide_policy_cb() -> Option<std.ffi.CFn<fn()>> = "vasa_decide_policy_cb"
+    @target(os: "linux")
     fn vasa_mbox_destroy_cb() -> Option<std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>)>> = "vasa_mbox_destroy_cb"
+    @target(os: "linux")
     fn vasa_mbox_closure_cb() -> Option<std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, Option<std.ffi.MutPtr<()>>)>> = "vasa_mbox_closure_cb"
 }
 
 pub extern service WebKitSys {
+    @target(os: "linux")
     fn gtk_init_check(
         argc: Option<std.ffi.MutPtr<i32>>,
         argv: Option<std.ffi.MutPtr<u64>>,
     ) -> i32 = "gtk_init_check"
+    @target(os: "linux")
     fn gtk_main_iteration_do(blocking: i32) -> i32 = "gtk_main_iteration_do"
+    @target(os: "linux")
     fn gtk_window_new(kind: GtkWindowType) -> Option<std.ffi.MutPtr<()>> = "gtk_window_new"
+    @target(os: "linux")
     fn gtk_window_set_title(
         window: Option<std.ffi.MutPtr<()>>,
         title: Option<std.ffi.CStr>,
     ) = "gtk_window_set_title"
+    @target(os: "linux")
     fn gtk_window_set_default_size(
         window: Option<std.ffi.MutPtr<()>>,
         width: i32,
         height: i32,
     ) = "gtk_window_set_default_size"
+    @target(os: "linux")
     fn gtk_window_set_resizable(window: Option<std.ffi.MutPtr<()>>, resizable: i32) = "gtk_window_set_resizable"
+    @target(os: "linux")
     fn gtk_window_set_decorated(window: Option<std.ffi.MutPtr<()>>, setting: i32) = "gtk_window_set_decorated"
+    @target(os: "linux")
     fn gtk_window_fullscreen(window: Option<std.ffi.MutPtr<()>>) = "gtk_window_fullscreen"
+    @target(os: "linux")
     fn gtk_window_unfullscreen(window: Option<std.ffi.MutPtr<()>>) = "gtk_window_unfullscreen"
+    @target(os: "linux")
     fn gtk_box_new(orientation: GtkOrientation, spacing: i32) -> Option<std.ffi.MutPtr<()>> = "gtk_box_new"
+    @target(os: "linux")
     fn gtk_box_pack_start(
         gtk_box: Option<std.ffi.MutPtr<()>>,
         child: Option<std.ffi.MutPtr<()>>,
@@ -263,14 +340,19 @@ pub extern service WebKitSys {
         fill: i32,
         padding: u32,
     ) = "gtk_box_pack_start"
+    @target(os: "linux")
     fn gtk_container_add(
         container: Option<std.ffi.MutPtr<()>>,
         widget: Option<std.ffi.MutPtr<()>>,
     ) = "gtk_container_add"
+    @target(os: "linux")
     fn gtk_widget_show_all(widget: Option<std.ffi.MutPtr<()>>) = "gtk_widget_show_all"
+    @target(os: "linux")
     fn gtk_widget_destroy(widget: Option<std.ffi.MutPtr<()>>) = "gtk_widget_destroy"
 
+    @target(os: "linux")
     fn g_object_unref(object: Option<std.ffi.MutPtr<()>>) = "g_object_unref"
+    @target(os: "linux")
     fn g_signal_connect_data(
         instance: Option<std.ffi.MutPtr<()>>,
         detailed_signal: Option<std.ffi.CStr>,
@@ -280,18 +362,23 @@ pub extern service WebKitSys {
         connect_flags: GConnectFlags,
     ) -> std.ffi.CULong = "g_signal_connect_data"
 
+    @target(os: "linux")
     fn webkit_web_context_new() -> Option<std.ffi.MutPtr<()>> = "webkit_web_context_new"
+    @target(os: "linux")
     fn webkit_web_context_get_security_manager(
         context: Option<std.ffi.MutPtr<()>>,
     ) -> Option<std.ffi.MutPtr<()>> = "webkit_web_context_get_security_manager"
+    @target(os: "linux")
     fn webkit_security_manager_register_uri_scheme_as_secure(
         security_manager: Option<std.ffi.MutPtr<()>>,
         scheme: Option<std.ffi.CStr>,
     ) = "webkit_security_manager_register_uri_scheme_as_secure"
+    @target(os: "linux")
     fn webkit_security_manager_register_uri_scheme_as_cors_enabled(
         security_manager: Option<std.ffi.MutPtr<()>>,
         scheme: Option<std.ffi.CStr>,
     ) = "webkit_security_manager_register_uri_scheme_as_cors_enabled"
+    @target(os: "linux")
     fn webkit_web_context_register_uri_scheme(
         context: Option<std.ffi.MutPtr<()>>,
         scheme: Option<std.ffi.CStr>,
@@ -300,14 +387,17 @@ pub extern service WebKitSys {
         user_data_destroy_func: Option<std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>)>>,
     ) = "webkit_web_context_register_uri_scheme"
 
+    @target(os: "linux")
     fn webkit_user_content_manager_register_script_message_handler(
         manager: Option<std.ffi.MutPtr<()>>,
         name: Option<std.ffi.CStr>,
     ) -> i32 = "webkit_user_content_manager_register_script_message_handler"
+    @target(os: "linux")
     fn webkit_user_content_manager_add_script(
         manager: Option<std.ffi.MutPtr<()>>,
         script: Option<std.ffi.MutPtr<()>>,
     ) = "webkit_user_content_manager_add_script"
+    @target(os: "linux")
     fn webkit_user_script_new(
         source: Option<std.ffi.CStr>,
         injected_frames: WebKitUserContentInjectedFrames,
@@ -315,28 +405,36 @@ pub extern service WebKitSys {
         allow_list: Option<std.ffi.Ptr<std.ffi.Ptr<i8>>>,
         block_list: Option<std.ffi.Ptr<std.ffi.Ptr<i8>>>,
     ) -> Option<std.ffi.MutPtr<()>> = "webkit_user_script_new"
+    @target(os: "linux")
     fn webkit_user_script_unref(user_script: Option<std.ffi.MutPtr<()>>) = "webkit_user_script_unref"
 
+    @target(os: "linux")
     fn webkit_web_view_new_with_context(
         context: Option<std.ffi.MutPtr<()>>,
     ) -> Option<std.ffi.MutPtr<()>> = "webkit_web_view_new_with_context"
+    @target(os: "linux")
     fn webkit_web_view_get_user_content_manager(
         web_view: Option<std.ffi.MutPtr<()>>,
     ) -> Option<std.ffi.MutPtr<()>> = "webkit_web_view_get_user_content_manager"
+    @target(os: "linux")
     fn webkit_web_view_load_html(
         web_view: Option<std.ffi.MutPtr<()>>,
         content: Option<std.ffi.CStr>,
         base_uri: Option<std.ffi.CStr>,
     ) = "webkit_web_view_load_html"
+    @target(os: "linux")
     fn webkit_web_view_load_uri(
         web_view: Option<std.ffi.MutPtr<()>>,
         uri: Option<std.ffi.CStr>,
     ) = "webkit_web_view_load_uri"
+    @target(os: "linux")
     fn webkit_web_view_get_settings(web_view: Option<std.ffi.MutPtr<()>>) -> Option<std.ffi.MutPtr<()>> = "webkit_web_view_get_settings"
+    @target(os: "linux")
     fn webkit_settings_set_enable_developer_extras(
         settings: Option<std.ffi.MutPtr<()>>,
         enabled: i32,
     ) = "webkit_settings_set_enable_developer_extras"
+    @target(os: "linux")
     fn webkit_settings_set_user_agent(
         settings: Option<std.ffi.MutPtr<()>>,
         user_agent: Option<std.ffi.CStr>,

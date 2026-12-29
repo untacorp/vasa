@@ -6,6 +6,7 @@ Package {
     caps: []
     deps: [
         Dep { name: "vasa.core" }
+        Dep { name: "vasa.runtime" }
     ]
     ffi: Ffi {
         symbols: ["gtk_*", "webkit_*", "g_*", "vasa_*"]

@@ -1,0 +1,10 @@
+/// `vasa.runtime`: Cross-platform WebView host interface, multi-window event loop, and headless `Fake` driver.
+Package {
+    name: "vasa.runtime"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "vasa.core" }
+    ]
+}

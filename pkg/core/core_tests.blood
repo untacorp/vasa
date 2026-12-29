@@ -356,6 +356,11 @@ test "navigation policy helpers and event emission renderers validate URIs and e
     let boot = init_script_with_token("tok")
     assert boot.contains("'use strict'") && boot.contains("nativePost") && boot.contains("jsonStringify")
     assert boot.contains("once: function") && boot.contains("unlisten()")
+
+    let gated = init_script_for_origins("tok", .Some("http://localhost:3000/app\nvasa://localhost/"))
+    assert gated.contains("if (window.self !== window.top) return;")
+    assert gated.contains("'http://localhost:3000'") && gated.contains("'vasa://localhost'")
+    assert gated.find("allowedOrigins.indexOf")? < gated.find("var token = 'tok'")?
 }
 
 test "WindowId and WindowEvent support equality and ControlFlow variants" {

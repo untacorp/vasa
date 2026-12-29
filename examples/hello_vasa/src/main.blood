@@ -23,9 +23,15 @@ pub service HelloApi {
 
 pub layer HelloApi.Live: HelloApi {
     fn greet(args: GreetArgs) -> GreetReply {
+        let rt_name = match std.os.target() {
+            .Linux => "WebKitGTK + vasa://"
+            .MacOs => "WKWebView + vasa://"
+            .Windows => "WebView2 + vasa://"
+            .Wasm => "Wasm + vasa://"
+        }
         GreetReply {
             message: "Hello from Blood 0.0.25 -> ${args.name}!",
-            runtime: "WebKitGTK + vasa://",
+            runtime: rt_name,
         }
     }
 
@@ -34,9 +40,9 @@ pub layer HelloApi.Live: HelloApi {
     }
 }
 
-pub fn run_with_host(config: vasa.core.WindowConfig) -> u8 needs { vasa.webkit.WebViewHost, vasa.core.ApiRouter, std.sys.Stdio } {
+pub fn run_with_host(config: vasa.core.WindowConfig) -> u8 needs { vasa.runtime.WebViewHost, vasa.core.ApiRouter, std.sys.Stdio } {
     let assets = bundled_assets()
-    vasa.webkit.run_api(
+    vasa.runtime.run_api(
         config,
         .Uri("vasa://localhost/index.html"),
         assets,
@@ -59,11 +65,30 @@ pub fn main() -> u8 {
     provide {
         HelloApi.Live,
         HelloApi.ApiRouter,
-        vasa.webkit.cabi.BridgeSys,
-        vasa.webkit.cabi.WebKitSys,
-        vasa.webkit.WebViewHost.GtkWebKit,
         std.sys.SystemStdio,
     } {
-        run_with_host(config)
+        if std.os.target() is .Linux {
+            provide {
+                vasa.webkit.cabi.BridgeSys,
+                vasa.webkit.cabi.WebKitSys,
+                vasa.webkit.GtkWebKit,
+            } {
+                run_with_host(config)
+            }
+        } else if std.os.target() is .MacOs {
+            provide {
+                vasa.wkwebview.cabi.WKBridgeSys,
+                vasa.wkwebview.WKWebView,
+            } {
+                run_with_host(config)
+            }
+        } else {
+            provide {
+                vasa.webview2.cabi.WebView2Sys,
+                vasa.webview2.WebView2,
+            } {
+                run_with_host(config)
+            }
+        }
     }
 }

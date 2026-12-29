@@ -1,0 +1,670 @@
+/// Multi-window `AppLoop`, typed `@derive(vasa.core.Api)` launchers, and frontend event helpers.
+namespace vasa.runtime
+
+pub fn emit_event_for_origin(
+    handle: WindowHandle,
+    expected_origin: str,
+    event_name: str,
+    payload: str,
+) needs { WebViewHost } fails { vasa.core.Error } {
+    WebViewHost.eval_js_for_nav(handle, 0u64, expected_origin, vasa.core.render_emit_script(event_name, payload))?
+}
+
+/// Emits a string event safely to `vasa://localhost` frontend listeners registered via `window.vasa.on(event_name, cb)`.
+pub fn emit_event(
+    handle: WindowHandle,
+    event_name: str,
+    payload: str,
+) needs { WebViewHost } fails { vasa.core.Error } {
+    emit_event_for_origin(handle, "vasa://localhost", event_name, payload)?
+}
+
+/// Emits a validated JSON payload safely to frontend listeners on `expected_origin`.
+pub fn emit_json_for_origin(
+    handle: WindowHandle,
+    expected_origin: str,
+    event_name: str,
+    raw_json: str,
+) needs { WebViewHost } fails { vasa.core.Error } {
+    let script = vasa.core.render_emit_json_script(event_name, raw_json)?
+    WebViewHost.eval_js_for_nav(handle, 0u64, expected_origin, script)?
+}
+
+/// Emits a validated JSON payload safely to `vasa://localhost` frontend listeners registered via `window.vasa.on(event_name, cb)`.
+pub fn emit_json(
+    handle: WindowHandle,
+    event_name: str,
+    raw_json: str,
+) needs { WebViewHost } fails { vasa.core.Error } {
+    emit_json_for_origin(handle, "vasa://localhost", event_name, raw_json)?
+}
+
+/// Per-window metadata stored in `AppLoop`.
+pub struct WindowSlot {
+    pub handle: WindowHandle
+    pub policy: vasa.core.CapabilityPolicy
+    pub assets: Vec<vasa.core.StaticAsset>
+}
+
+/// Multi-window application event surfaced to user handlers.
+pub enum AppEvent {
+    Window {
+        window_id: vasa.core.WindowId
+        event: vasa.core.WindowEvent
+    }
+    Ipc {
+        window_id: vasa.core.WindowId
+        raw_json: str
+        origin_uri: str
+        nav_id: u64
+    }
+}
+
+/// Multi-window event loop controller coordinating window lifecycle, custom `vasa://` assets,
+/// navigation policies, and per-window origin-verified IPC dispatch.
+pub struct AppLoop {
+    priv loop_handle: Option<std.ffi.MutPtr<()>>
+    priv windows: Map<u64, WindowSlot>
+    priv closed: bool = false
+}
+
+/// Creates a new multi-window event loop using the active `WebViewHost`.
+pub fn AppLoop.new() -> AppLoop needs { WebViewHost } fails { vasa.core.Error } {
+    let loop_handle = WebViewHost.loop_new()?
+    AppLoop {
+        loop_handle,
+        windows: Map.new(),
+        closed: false,
+    }
+}
+
+priv fn AppLoop.require_handle(app: AppLoop, window_id: vasa.core.WindowId) -> WindowHandle fails { vasa.core.Error } {
+    if app.closed {
+        fail .Platform { message: "event loop has already been closed" }
+    }
+    let .Some(slot) = app.windows.get_view(window_id.raw) else {
+        fail .Platform { message: "unknown or closed window id" }
+    }
+    slot.handle
+}
+
+/// Opens a new window attached to this event loop, mounting inline `.Html` onto `vasa://localhost/index.html`.
+pub fn AppLoop.open_window(
+    mut app: AppLoop,
+    config: vasa.core.WindowConfig,
+    content: vasa.core.ContentSource,
+    policy: vasa.core.CapabilityPolicy,
+    assets: [vasa.core.StaticAsset],
+) -> vasa.core.WindowId needs { WebViewHost } fails { vasa.core.Error } {
+    app.open_window_with(config, content, policy, assets, false)?
+}
+
+/// Opens a new window attached to this event loop with explicit navigation-interception toggle.
+pub fn AppLoop.open_window_with(
+    mut app: AppLoop,
+    config: vasa.core.WindowConfig,
+    content: vasa.core.ContentSource,
+    policy: vasa.core.CapabilityPolicy,
+    assets: [vasa.core.StaticAsset],
+    intercept_nav: bool,
+) -> vasa.core.WindowId needs { WebViewHost } fails { vasa.core.Error } {
+    if app.closed {
+        fail .Platform { message: "event loop has already been closed" }
+    }
+    let (target, resolved_assets) = mount_content_with_assets(content, assets)?
+    let handle = WebViewHost.loop_open_window(app.loop_handle, config)?
+    WebViewHost.set_allowed_origins(handle, policy) catch {
+        err => {
+            WebViewHost.loop_discard_window(app.loop_handle, handle.id)
+            WebViewHost.close(handle)
+            fail err
+        }
+    }
+    WebViewHost.set_nav_intercept(handle, intercept_nav) catch {
+        err => {
+            WebViewHost.loop_discard_window(app.loop_handle, handle.id)
+            WebViewHost.close(handle)
+            fail err
+        }
+    }
+    WebViewHost.load(handle, target) catch {
+        err => {
+            WebViewHost.loop_discard_window(app.loop_handle, handle.id)
+            WebViewHost.close(handle)
+            fail err
+        }
+    }
+    app.windows.insert(handle.id.raw, WindowSlot {
+        handle,
+        policy: policy.clone(),
+        assets: resolved_assets,
+    })
+    handle.id
+}
+
+pub fn AppLoop.set_title(app: AppLoop, window_id: vasa.core.WindowId, title: str) needs { WebViewHost } fails { vasa.core.Error } {
+    WebViewHost.set_title(app.require_handle(window_id)?, title)?
+}
+
+pub fn AppLoop.set_size(app: AppLoop, window_id: vasa.core.WindowId, width: i32, height: i32) needs { WebViewHost } fails { vasa.core.Error } {
+    WebViewHost.set_size(app.require_handle(window_id)?, width, height)?
+}
+
+pub fn AppLoop.set_min_size(
+    app: AppLoop,
+    window_id: vasa.core.WindowId,
+    min_width: Option<i32>,
+    min_height: Option<i32>,
+) needs { WebViewHost } fails { vasa.core.Error } {
+    WebViewHost.set_min_size(app.require_handle(window_id)?, min_width, min_height)?
+}
+
+pub fn AppLoop.set_resizable(app: AppLoop, window_id: vasa.core.WindowId, resizable: bool) needs { WebViewHost } fails { vasa.core.Error } {
+    WebViewHost.set_resizable(app.require_handle(window_id)?, resizable)?
+}
+
+pub fn AppLoop.set_decorations(app: AppLoop, window_id: vasa.core.WindowId, decorations: bool) needs { WebViewHost } fails { vasa.core.Error } {
+    WebViewHost.set_decorations(app.require_handle(window_id)?, decorations)?
+}
+
+pub fn AppLoop.set_fullscreen(app: AppLoop, window_id: vasa.core.WindowId, fullscreen: bool) needs { WebViewHost } fails { vasa.core.Error } {
+    WebViewHost.set_fullscreen(app.require_handle(window_id)?, fullscreen)?
+}
+
+pub fn AppLoop.set_visible(app: AppLoop, window_id: vasa.core.WindowId, visible: bool) needs { WebViewHost } fails { vasa.core.Error } {
+    WebViewHost.set_visible(app.require_handle(window_id)?, visible)?
+}
+
+pub fn AppLoop.focus(app: AppLoop, window_id: vasa.core.WindowId) needs { WebViewHost } fails { vasa.core.Error } {
+    WebViewHost.focus(app.require_handle(window_id)?)?
+}
+
+pub fn AppLoop.current_size(app: AppLoop, window_id: vasa.core.WindowId) -> (i32, i32) needs { WebViewHost } fails { vasa.core.Error } {
+    WebViewHost.current_size(app.require_handle(window_id)?)?
+}
+
+pub fn AppLoop.current_uri(app: AppLoop, window_id: vasa.core.WindowId) -> str needs { WebViewHost } fails { vasa.core.Error } {
+    WebViewHost.current_uri(app.require_handle(window_id)?)?
+}
+
+pub fn AppLoop.set_nav_intercept(app: AppLoop, window_id: vasa.core.WindowId, enabled: bool) needs { WebViewHost } fails { vasa.core.Error } {
+    WebViewHost.set_nav_intercept(app.require_handle(window_id)?, enabled)?
+}
+
+pub fn AppLoop.eval_js(app: AppLoop, window_id: vasa.core.WindowId, script: str) needs { WebViewHost } fails { vasa.core.Error } {
+    WebViewHost.eval_js(app.require_handle(window_id)?, script)?
+}
+
+pub fn AppLoop.emit_event_for_origin(
+    app: AppLoop,
+    window_id: vasa.core.WindowId,
+    expected_origin: str,
+    event_name: str,
+    payload: str,
+) needs { WebViewHost } fails { vasa.core.Error } {
+    emit_event_for_origin(app.require_handle(window_id)?, expected_origin, event_name, payload)?
+}
+
+pub fn AppLoop.emit_event(
+    app: AppLoop,
+    window_id: vasa.core.WindowId,
+    event_name: str,
+    payload: str,
+) needs { WebViewHost } fails { vasa.core.Error } {
+    emit_event(app.require_handle(window_id)?, event_name, payload)?
+}
+
+pub fn AppLoop.emit_json_for_origin(
+    app: AppLoop,
+    window_id: vasa.core.WindowId,
+    expected_origin: str,
+    event_name: str,
+    raw_json: str,
+) needs { WebViewHost } fails { vasa.core.Error } {
+    emit_json_for_origin(app.require_handle(window_id)?, expected_origin, event_name, raw_json)?
+}
+
+pub fn AppLoop.emit_json(
+    app: AppLoop,
+    window_id: vasa.core.WindowId,
+    event_name: str,
+    raw_json: str,
+) needs { WebViewHost } fails { vasa.core.Error } {
+    emit_json(app.require_handle(window_id)?, event_name, raw_json)?
+}
+
+/// Closes a specific open window; triggers a `WindowEvent.Destroyed` notification on `next_event`.
+pub fn AppLoop.close_window(mut app: AppLoop, window_id: vasa.core.WindowId) needs { WebViewHost } {
+    if app.closed {
+        return
+    }
+    WebViewHost.loop_close_window(app.loop_handle, window_id)
+    if app.windows.remove(window_id.raw) is .Some(slot) {
+        WebViewHost.close(slot.handle)
+    }
+}
+
+/// Number of currently live windows attached to this event loop.
+pub fn AppLoop.window_count(app: AppLoop) -> u64 needs { WebViewHost } {
+    if app.closed {
+        return 0u64
+    }
+    WebViewHost.loop_window_count(app.loop_handle)
+}
+
+/// Polls until the next application/window event arrives, automatically replying to `vasa://` assets
+/// and forwarding `NavigationRequest`s through `on_nav`. Returns `.None` once no windows remain.
+pub fn AppLoop.next_event(
+    mut app: AppLoop,
+    on_nav: (vasa.core.WindowId, vasa.core.NavigationRequest) -> vasa.core.NavigationDecision from { on_nav },
+) -> Option<AppEvent> needs { WebViewHost } fails { vasa.core.Error } {
+    if app.closed {
+        return .None
+    }
+    loop {
+        let .Some(evt) = WebViewHost.loop_next_event(app.loop_handle)? else { return .None }
+        let wid = evt.window_id
+        match evt.kind {
+            .UriRequest(raw_uri) => {
+                if app.windows.get_view(wid.raw) is .Some(slot) {
+                    let resp = vasa.core.resolve_static_asset(raw_uri, slot.assets)
+                    WebViewHost.reply_uri(slot.handle, move resp)?
+                }
+            }
+            .NavigationRequest(req) => {
+                let handle_opt = app.windows.get_view(wid.raw).map { move slot => slot.handle }
+                if handle_opt is .Some(h) {
+                    let dec = on_nav(wid, req)
+                    WebViewHost.resolve_navigation(h, dec)?
+                }
+            }
+            .Ipc(msg) => {
+                return .Some(AppEvent.Ipc {
+                    window_id: wid,
+                    raw_json: msg.raw_json,
+                    origin_uri: msg.origin_uri,
+                    nav_id: msg.nav_id,
+                })
+            }
+            .Window(win_evt) => {
+                if win_evt is .Destroyed {
+                    if app.windows.remove(wid.raw) is .Some(slot) {
+                        WebViewHost.close(slot.handle)
+                    }
+                }
+                return .Some(AppEvent.Window { window_id: wid, event: win_evt })
+            }
+        }
+    }
+}
+
+/// Dispatches a raw IPC message from `AppEvent.Ipc` against the window's `CapabilityPolicy` and posts
+/// any JS response back to the originating `nav_id` and normalized origin.
+pub fn AppLoop.reply_ipc(
+    app: AppLoop,
+    window_id: vasa.core.WindowId,
+    raw_json: str,
+    origin_uri: str,
+    nav_id: u64,
+    handler: (str, str) -> Result<str, str> from { handler },
+) needs { WebViewHost } fails { vasa.core.Error } {
+    let meta = app.windows.get_view(window_id.raw).map { move slot =>
+        (slot.handle, slot.policy.clone())
+    }
+    if meta is .Some((handle, policy)) {
+        let reply_js = vasa.core.dispatch_ipc_with_origin(raw_json, origin_uri, policy, handler)
+        if !reply_js.is_empty() {
+            let expected_origin = vasa.core.extract_origin(origin_uri)
+            WebViewHost.eval_js_for_nav(handle, nav_id, expected_origin, reply_js)?
+        }
+    }
+}
+
+priv fn app_poll_result(
+    mut app: AppLoop,
+    on_nav: (vasa.core.WindowId, vasa.core.NavigationRequest) -> vasa.core.NavigationDecision from { on_nav },
+) -> Result<Option<AppEvent>, vasa.core.Error> needs { WebViewHost } {
+    try app.next_event(on_nav)
+}
+
+priv fn app_reply_ipc_result(
+    app: AppLoop,
+    window_id: vasa.core.WindowId,
+    raw_json: str,
+    origin_uri: str,
+    nav_id: u64,
+    on_ipc: (vasa.core.WindowId, str, str) -> Result<str, str> from { on_ipc },
+) -> Result<(), vasa.core.Error> needs { WebViewHost } {
+    try {
+        app.reply_ipc(window_id, raw_json, origin_uri, nav_id) { cmd, payload =>
+            on_ipc(window_id, cmd, payload)
+        }?
+    }
+}
+
+priv fn app_run_owned(
+    move init_app: AppLoop,
+    on_nav: (vasa.core.WindowId, vasa.core.NavigationRequest) -> vasa.core.NavigationDecision from { on_nav },
+    on_ipc: (vasa.core.WindowId, str, str) -> Result<str, str> from { on_ipc },
+    on_window: (mut AppLoop, vasa.core.WindowId, vasa.core.WindowEvent) -> vasa.core.ControlFlow from { on_window },
+) needs { WebViewHost } fails { vasa.core.Error } {
+    let s = init_app
+    let loop_err: Option<vasa.core.Error> = .None
+    loop {
+        let evt_opt = match app_poll_result(mut s, on_nav) {
+            .Ok(opt) => opt
+            .Err(err) => {
+                loop_err = .Some(err)
+                break
+            }
+        }
+        let .Some(evt) = evt_opt else { break }
+        match evt {
+            .Window { window_id, event } => {
+                match on_window(mut s, window_id, event) {
+                    .Exit => break
+                    .Continue => {}
+                }
+            }
+            .Ipc { window_id, raw_json, origin_uri, nav_id } => {
+                match app_reply_ipc_result(s, window_id, raw_json, origin_uri, nav_id, on_ipc) {
+                    .Ok(_) => {}
+                    .Err(err) => {
+                        loop_err = .Some(err)
+                        break
+                    }
+                }
+            }
+        }
+    }
+    s.close()
+    if loop_err is .Some(err) {
+        fail err
+    }
+}
+
+/// Runs the multi-window event loop until `on_window` returns `.Exit` or all windows close,
+/// cleaning up all windows on both normal exit and failure.
+pub fn AppLoop.run(
+    mut app: AppLoop,
+    on_nav: (vasa.core.WindowId, vasa.core.NavigationRequest) -> vasa.core.NavigationDecision from { on_nav },
+    on_ipc: (vasa.core.WindowId, str, str) -> Result<str, str> from { on_ipc },
+    on_window: (mut AppLoop, vasa.core.WindowId, vasa.core.WindowEvent) -> vasa.core.ControlFlow from { on_window },
+) needs { WebViewHost } fails { vasa.core.Error } {
+    let owned = std.mem.replace(mut app, AppLoop {
+        loop_handle: .None,
+        windows: Map.new(),
+        closed: true,
+    })
+    app_run_owned(move owned, on_nav, on_ipc, on_window)?
+}
+
+/// Convenience multi-window runner dispatching IPC requests across windows using a shared `CommandRouter`.
+pub fn AppLoop.run_router(
+    mut app: AppLoop,
+    router: view vasa.core.CommandRouter,
+    on_nav: (vasa.core.WindowId, vasa.core.NavigationRequest) -> vasa.core.NavigationDecision from { on_nav },
+    on_window: (mut AppLoop, vasa.core.WindowId, vasa.core.WindowEvent) -> vasa.core.ControlFlow from { on_window },
+) needs { WebViewHost } fails { vasa.core.Error } {
+    app.run(
+        on_nav,
+        { _wid, cmd, payload => router.dispatch(cmd, payload) },
+        on_window,
+    )?
+}
+
+/// Opens a new window attached to `app` configured with the active `vasa.core.ApiRouter.policy()`
+/// and navigation interception enabled for `AppLoop.run_api`'s `on_nav` handler.
+pub fn AppLoop.open_api_window(
+    mut app: AppLoop,
+    config: vasa.core.WindowConfig,
+    content: vasa.core.ContentSource,
+    assets: [vasa.core.StaticAsset],
+) -> vasa.core.WindowId needs { WebViewHost, vasa.core.ApiRouter } fails { vasa.core.Error } {
+    app.open_api_window_with(config, content, assets, true)?
+}
+
+/// Opens a new window attached to `app` configured with `vasa.core.ApiRouter.policy()` and
+/// explicit navigation interception control.
+pub fn AppLoop.open_api_window_with(
+    mut app: AppLoop,
+    config: vasa.core.WindowConfig,
+    content: vasa.core.ContentSource,
+    assets: [vasa.core.StaticAsset],
+    intercept_nav: bool,
+) -> vasa.core.WindowId needs { WebViewHost, vasa.core.ApiRouter } fails { vasa.core.Error } {
+    app.open_window_with(config, content, vasa.core.ApiRouter.policy(), assets, intercept_nav)?
+}
+
+/// Convenience multi-window runner dispatching IPC requests through the active `@derive(vasa.core.Api)` `ApiRouter` service.
+pub fn AppLoop.run_api(
+    mut app: AppLoop,
+    on_nav: (vasa.core.WindowId, vasa.core.NavigationRequest) -> vasa.core.NavigationDecision from { on_nav },
+    on_window: (mut AppLoop, vasa.core.WindowId, vasa.core.WindowEvent) -> vasa.core.ControlFlow from { on_window },
+) needs { WebViewHost, vasa.core.ApiRouter } fails { vasa.core.Error } {
+    app.run(
+        on_nav,
+        { _wid, cmd, payload => vasa.core.ApiRouter.dispatch(cmd, payload) },
+        on_window,
+    )?
+}
+
+/// Closes all open windows and releases loop resources deterministically. Idempotent.
+pub fn AppLoop.close(mut app: AppLoop) needs { WebViewHost } {
+    if app.closed {
+        return
+    }
+    let ids: Vec<u64> = []
+    for k in app.windows.keys_view() {
+        ids.push(k)
+    }
+    for id in ids {
+        app.close_window(vasa.core.WindowId { raw: id })
+    }
+    WebViewHost.loop_free(app.loop_handle)
+    app.loop_handle = .None
+    app.closed = true
+}
+
+/// Default `tao`-style close handler: closes the requested window and exits once the last window closes.
+pub fn close_on_request(
+    mut app: AppLoop,
+    window_id: vasa.core.WindowId,
+    event: vasa.core.WindowEvent,
+) -> vasa.core.ControlFlow needs { WebViewHost } {
+    if event is .CloseRequested {
+        app.close_window(window_id)
+        if app.window_count() == 0u64 {
+            return .Exit
+        }
+    }
+    .Continue
+}
+
+priv fn run_event_loop(
+    config: vasa.core.WindowConfig,
+    content: vasa.core.ContentSource,
+    policy: vasa.core.CapabilityPolicy,
+    intercept_nav: bool,
+    on_uri: str -> vasa.core.AssetResponse from { on_uri },
+    on_nav: vasa.core.NavigationRequest -> vasa.core.NavigationDecision from { on_nav },
+    handler: (str, str) -> Result<str, str> from { handler },
+) needs { WebViewHost } fails { vasa.core.Error } {
+    let sess = WebViewHost.open(config)?
+    defer WebViewHost.close(sess)
+    WebViewHost.set_allowed_origins(sess, policy)?
+    WebViewHost.set_nav_intercept(sess, intercept_nav)?
+    WebViewHost.load(sess, content)?
+    loop {
+        match WebViewHost.next_event(sess)? {
+            .Closed => break
+            .UriRequest(raw_uri) => {
+                let resp = on_uri(raw_uri)
+                WebViewHost.reply_uri(sess, move resp)?
+            }
+            .NavigationRequest(nav_req) => {
+                let decision = on_nav(nav_req)
+                WebViewHost.resolve_navigation(sess, decision)?
+            }
+            .Ipc(msg) => {
+                let reply_js = vasa.core.dispatch_ipc_with_origin(msg.raw_json, msg.origin_uri, policy, handler)
+                if !reply_js.is_empty() {
+                    let expected_origin = vasa.core.extract_origin(msg.origin_uri)
+                    WebViewHost.eval_js_for_nav(sess, msg.nav_id, expected_origin, reply_js)?
+                }
+            }
+        }
+    }
+}
+
+priv fn mount_content_with_assets(
+    content: vasa.core.ContentSource,
+    assets: [vasa.core.StaticAsset],
+) -> (vasa.core.ContentSource, Vec<vasa.core.StaticAsset>) fails { vasa.core.Error } {
+    match content {
+        .Html(html) => {
+            let merged: Vec<vasa.core.StaticAsset> = [
+                vasa.core.StaticAsset.from_text("index.html", html)?,
+            ]
+            for asset in assets {
+                if asset.path != "index.html" {
+                    merged.push(asset.clone())
+                }
+            }
+            (.Uri("vasa://localhost/index.html"), merged)
+        }
+        .Uri(_) => {
+            let copy: Vec<vasa.core.StaticAsset> = []
+            for asset in assets {
+                copy.push(asset.clone())
+            }
+            (content.clone(), copy)
+        }
+    }
+}
+
+/// Runs a `vasa` desktop WebView window with a custom `vasa://` URI handler and origin+nav-checked IPC loop.
+pub fn run_app_with_protocol(
+    config: vasa.core.WindowConfig,
+    content: vasa.core.ContentSource,
+    policy: vasa.core.CapabilityPolicy,
+    on_uri: str -> vasa.core.AssetResponse from { on_uri },
+    handler: (str, str) -> Result<str, str> from { handler },
+) needs { WebViewHost } fails { vasa.core.Error } {
+    run_event_loop(
+        config,
+        content,
+        policy,
+        false,
+        on_uri,
+        { _nav => vasa.core.NavigationDecision.Allow },
+        handler,
+    )?
+}
+
+/// Opens a `vasa` desktop WebView window serving static `assets` under `vasa://localhost/`.
+/// Inline `.Html(html)` content is automatically mounted at `vasa://localhost/index.html` so it runs in the trusted origin.
+pub fn run_app_with_assets(
+    config: vasa.core.WindowConfig,
+    content: vasa.core.ContentSource,
+    policy: vasa.core.CapabilityPolicy,
+    assets: [vasa.core.StaticAsset],
+    handler: (str, str) -> Result<str, str> from { handler },
+) needs { WebViewHost } fails { vasa.core.Error } {
+    let (target, resolved_assets) = mount_content_with_assets(content, assets)?
+    run_event_loop(
+        config,
+        target,
+        policy,
+        false,
+        { raw_uri => vasa.core.resolve_static_asset(raw_uri, resolved_assets) },
+        { _nav => vasa.core.NavigationDecision.Allow },
+        handler,
+    )?
+}
+
+/// Opens a `vasa` desktop WebView window with an explicit optional `on_navigation` policy hook.
+pub fn run_app_with_navigation(
+    config: vasa.core.WindowConfig,
+    content: vasa.core.ContentSource,
+    policy: vasa.core.CapabilityPolicy,
+    assets: [vasa.core.StaticAsset],
+    on_navigation: vasa.core.NavigationRequest -> vasa.core.NavigationDecision from { on_navigation },
+    handler: (str, str) -> Result<str, str> from { handler },
+) needs { WebViewHost } fails { vasa.core.Error } {
+    let (target, resolved_assets) = mount_content_with_assets(content, assets)?
+    run_event_loop(
+        config,
+        target,
+        policy,
+        true,
+        { raw_uri => vasa.core.resolve_static_asset(raw_uri, resolved_assets) },
+        on_navigation,
+        handler,
+    )?
+}
+
+/// Opens a `vasa` desktop WebView window serving `assets` and routing commands via `router`.
+pub fn run_router(
+    config: vasa.core.WindowConfig,
+    content: vasa.core.ContentSource,
+    router: view vasa.core.CommandRouter,
+    assets: [vasa.core.StaticAsset],
+) needs { WebViewHost } fails { vasa.core.Error } {
+    let policy = router.policy()
+    run_app_with_assets(config, content, policy, assets) { cmd, payload =>
+        router.dispatch(cmd, payload)
+    }?
+}
+
+/// Opens a `vasa` desktop WebView window routing commands via `router` and enforcing an `on_navigation` policy.
+pub fn run_router_with_navigation(
+    config: vasa.core.WindowConfig,
+    content: vasa.core.ContentSource,
+    router: view vasa.core.CommandRouter,
+    assets: [vasa.core.StaticAsset],
+    on_navigation: vasa.core.NavigationRequest -> vasa.core.NavigationDecision from { on_navigation },
+) needs { WebViewHost } fails { vasa.core.Error } {
+    let policy = router.policy()
+    run_app_with_navigation(config, content, policy, assets, on_navigation) { cmd, payload =>
+        router.dispatch(cmd, payload)
+    }?
+}
+
+/// Opens a `vasa` desktop WebView window, serves `content`, and dispatches frontend
+/// `window.vasa.invoke(...)` calls through `policy` and `handler` until closed.
+pub fn run_app(
+    config: vasa.core.WindowConfig,
+    content: vasa.core.ContentSource,
+    policy: vasa.core.CapabilityPolicy,
+    handler: (str, str) -> Result<str, str> from { handler },
+) needs { WebViewHost } fails { vasa.core.Error } {
+    let empty_assets: Vec<vasa.core.StaticAsset> = []
+    run_app_with_assets(config, content, policy, empty_assets, handler)?
+}
+
+/// Opens a `vasa` desktop WebView window serving `assets` and dispatching IPC via the provided `@derive(vasa.core.Api)` `ApiRouter` service.
+pub fn run_api(
+    config: vasa.core.WindowConfig,
+    content: vasa.core.ContentSource,
+    assets: [vasa.core.StaticAsset],
+) needs { WebViewHost, vasa.core.ApiRouter } fails { vasa.core.Error } {
+    let policy = vasa.core.ApiRouter.policy()
+    run_app_with_assets(config, content, policy, assets) { cmd, payload =>
+        vasa.core.ApiRouter.dispatch(cmd, payload)
+    }?
+}
+
+/// Opens a `vasa` desktop WebView window with an explicit `CapabilityPolicy` and `on_navigation` hook,
+/// dispatching IPC via the provided `@derive(vasa.core.Api)` `ApiRouter` service.
+pub fn run_api_with(
+    config: vasa.core.WindowConfig,
+    content: vasa.core.ContentSource,
+    policy: vasa.core.CapabilityPolicy,
+    assets: [vasa.core.StaticAsset],
+    on_navigation: vasa.core.NavigationRequest -> vasa.core.NavigationDecision from { on_navigation },
+) needs { WebViewHost, vasa.core.ApiRouter } fails { vasa.core.Error } {
+    run_app_with_navigation(config, content, policy, assets, on_navigation) { cmd, payload =>
+        vasa.core.ApiRouter.dispatch(cmd, payload)
+    }?
+}

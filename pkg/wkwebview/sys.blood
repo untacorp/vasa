@@ -1,0 +1,282 @@
+/// C-ABI FFI surface for macOS Cocoa + `WKWebView` bridge (`bridge_macos.m`),
+/// audited against `bridge_macos.h` via `blood-bindgen check --strict`.
+namespace vasa.wkwebview.cabi
+
+pub extern service WKBridgeSys {
+    @target(os: "macos")
+    fn vasa_wk_window_open(
+        title: Option<std.ffi.CStr>,
+        width: i32,
+        height: i32,
+        min_width: i32,
+        min_height: i32,
+        resizable: i32,
+        decorations: i32,
+        fullscreen: i32,
+        devtools: i32,
+        visible: i32,
+        user_agent: Option<std.ffi.CStr>,
+    ) -> Option<std.ffi.MutPtr<()>> = "vasa_wk_window_open"
+
+    @target(os: "macos")
+    fn vasa_wk_mbox_retain(mbox: Option<std.ffi.MutPtr<()>>) = "vasa_wk_mbox_retain"
+
+    @target(os: "macos")
+    fn vasa_wk_mbox_release_ref(mbox: Option<std.ffi.MutPtr<()>>) = "vasa_wk_mbox_release_ref"
+
+    @target(os: "macos")
+    fn vasa_wk_mbox_free(mbox: Option<std.ffi.MutPtr<()>>) = "vasa_wk_mbox_free"
+
+    @target(os: "macos")
+    fn vasa_wk_handle_register(mbox: Option<std.ffi.MutPtr<()>>) -> u64 = "vasa_wk_handle_register"
+
+    @target(os: "macos")
+    fn vasa_wk_handle_mbox(handle_id: u64) -> Option<std.ffi.MutPtr<()>> = "vasa_wk_handle_mbox"
+
+    @target(os: "macos")
+    fn vasa_wk_handle_closed(handle_id: u64) -> i32 = "vasa_wk_handle_closed"
+
+    @target(os: "macos")
+    fn vasa_wk_handle_close(handle_id: u64) = "vasa_wk_handle_close"
+
+    @target(os: "macos")
+    fn vasa_wk_mbox_load_html(
+        mbox: Option<std.ffi.MutPtr<()>>,
+        html: Option<std.ffi.CStr>,
+    ) = "vasa_wk_mbox_load_html"
+
+    @target(os: "macos")
+    fn vasa_wk_mbox_load_uri(
+        mbox: Option<std.ffi.MutPtr<()>>,
+        uri: Option<std.ffi.CStr>,
+    ) = "vasa_wk_mbox_load_uri"
+
+    @target(os: "macos")
+    fn vasa_wk_mbox_set_intercept_close(
+        mbox: Option<std.ffi.MutPtr<()>>,
+        enabled: i32,
+    ) = "vasa_wk_mbox_set_intercept_close"
+
+    @target(os: "macos")
+    fn vasa_wk_mbox_set_title(
+        mbox: Option<std.ffi.MutPtr<()>>,
+        title: Option<std.ffi.CStr>,
+    ) = "vasa_wk_mbox_set_title"
+
+    @target(os: "macos")
+    fn vasa_wk_mbox_set_size(
+        mbox: Option<std.ffi.MutPtr<()>>,
+        width: i32,
+        height: i32,
+    ) = "vasa_wk_mbox_set_size"
+
+    @target(os: "macos")
+    fn vasa_wk_mbox_set_min_size(
+        mbox: Option<std.ffi.MutPtr<()>>,
+        min_width: i32,
+        min_height: i32,
+    ) = "vasa_wk_mbox_set_min_size"
+
+    @target(os: "macos")
+    fn vasa_wk_mbox_set_resizable(
+        mbox: Option<std.ffi.MutPtr<()>>,
+        resizable: i32,
+    ) = "vasa_wk_mbox_set_resizable"
+
+    @target(os: "macos")
+    fn vasa_wk_mbox_set_decorations(
+        mbox: Option<std.ffi.MutPtr<()>>,
+        decorations: i32,
+    ) = "vasa_wk_mbox_set_decorations"
+
+    @target(os: "macos")
+    fn vasa_wk_mbox_set_fullscreen(
+        mbox: Option<std.ffi.MutPtr<()>>,
+        fullscreen: i32,
+    ) = "vasa_wk_mbox_set_fullscreen"
+
+    @target(os: "macos")
+    fn vasa_wk_mbox_set_visible(
+        mbox: Option<std.ffi.MutPtr<()>>,
+        visible: i32,
+    ) = "vasa_wk_mbox_set_visible"
+
+    @target(os: "macos")
+    fn vasa_wk_mbox_focus(mbox: Option<std.ffi.MutPtr<()>>) = "vasa_wk_mbox_focus"
+
+    @target(os: "macos")
+    fn vasa_wk_mbox_get_size(
+        mbox: Option<std.ffi.Ptr<()>>,
+        @ptr mut out_w: [i32],
+        @ptr mut out_h: [i32],
+    ) -> i32 = "vasa_wk_mbox_get_size"
+
+    @target(os: "macos")
+    fn vasa_wk_mbox_set_init_script(
+        mbox: Option<std.ffi.MutPtr<()>>,
+        script: Option<std.ffi.CStr>,
+        allow_patterns_nl: Option<std.ffi.CStr>,
+    ) -> i32 = "vasa_wk_mbox_set_init_script"
+
+    @target(os: "macos")
+    fn vasa_wk_mbox_set_nav_intercept(
+        mbox: Option<std.ffi.MutPtr<()>>,
+        enabled: i32,
+    ) = "vasa_wk_mbox_set_nav_intercept"
+
+    @target(os: "macos")
+    fn vasa_wk_mbox_peek_nav_len(mbox: Option<std.ffi.Ptr<()>>) -> i32 = "vasa_wk_mbox_peek_nav_len"
+
+    @target(os: "macos")
+    fn vasa_wk_mbox_peek_nav_kind(mbox: Option<std.ffi.Ptr<()>>) -> i32 = "vasa_wk_mbox_peek_nav_kind"
+
+    @target(os: "macos")
+    fn vasa_wk_mbox_peek_nav_into(
+        mbox: Option<std.ffi.Ptr<()>>,
+        @ptr mut out: [u8],
+        cap: u64,
+    ) -> i32 = "vasa_wk_mbox_peek_nav_into"
+
+    @target(os: "macos")
+    fn vasa_wk_mbox_resolve_nav(
+        mbox: Option<std.ffi.MutPtr<()>>,
+        decision_code: i32,
+    ) = "vasa_wk_mbox_resolve_nav"
+
+    @target(os: "macos")
+    fn vasa_wk_mbox_copy_token(
+        mbox: Option<std.ffi.Ptr<()>>,
+        @ptr mut out: [u8],
+        cap: u64,
+    ) -> i32 = "vasa_wk_mbox_copy_token"
+
+    @target(os: "macos")
+    fn vasa_wk_mbox_closed(mbox: Option<std.ffi.Ptr<()>>) -> i32 = "vasa_wk_mbox_closed"
+
+    @target(os: "macos")
+    fn vasa_wk_mbox_live(mbox: Option<std.ffi.Ptr<()>>) -> i32 = "vasa_wk_mbox_live"
+
+    @target(os: "macos")
+    fn vasa_wk_mbox_current_uri_len(mbox: Option<std.ffi.Ptr<()>>) -> i32 = "vasa_wk_mbox_current_uri_len"
+
+    @target(os: "macos")
+    fn vasa_wk_mbox_copy_current_uri(
+        mbox: Option<std.ffi.Ptr<()>>,
+        @ptr mut out: [u8],
+        cap: u64,
+    ) -> i32 = "vasa_wk_mbox_copy_current_uri"
+
+    @target(os: "macos")
+    fn vasa_wk_mbox_peek_len(mbox: Option<std.ffi.Ptr<()>>) -> i32 = "vasa_wk_mbox_peek_len"
+
+    @target(os: "macos")
+    fn vasa_wk_mbox_peek_nav_id(mbox: Option<std.ffi.Ptr<()>>) -> u64 = "vasa_wk_mbox_peek_nav_id"
+
+    @target(os: "macos")
+    fn vasa_wk_mbox_peek_origin_len(mbox: Option<std.ffi.Ptr<()>>) -> i32 = "vasa_wk_mbox_peek_origin_len"
+
+    @target(os: "macos")
+    fn vasa_wk_mbox_copy_origin(
+        mbox: Option<std.ffi.Ptr<()>>,
+        @ptr mut out: [u8],
+        cap: u64,
+    ) -> i32 = "vasa_wk_mbox_copy_origin"
+
+    @target(os: "macos")
+    fn vasa_wk_mbox_pop_into(
+        mbox: Option<std.ffi.MutPtr<()>>,
+        @ptr mut out: [u8],
+        cap: u64,
+    ) -> i32 = "vasa_wk_mbox_pop_into"
+
+    @target(os: "macos")
+    fn vasa_wk_mbox_peek_uri_len(mbox: Option<std.ffi.Ptr<()>>) -> i32 = "vasa_wk_mbox_peek_uri_len"
+
+    @target(os: "macos")
+    fn vasa_wk_mbox_peek_uri_into(
+        mbox: Option<std.ffi.Ptr<()>>,
+        @ptr mut out: [u8],
+        cap: u64,
+    ) -> i32 = "vasa_wk_mbox_peek_uri_into"
+
+    @target(os: "macos")
+    fn vasa_wk_mbox_reply_uri(
+        mbox: Option<std.ffi.MutPtr<()>>,
+        status: u16,
+        mime: Option<std.ffi.CStr>,
+        @ptr body: [u8],
+        len: u64,
+    ) = "vasa_wk_mbox_reply_uri"
+
+    @target(os: "macos")
+    fn vasa_wk_mbox_reject_uri(
+        mbox: Option<std.ffi.MutPtr<()>>,
+        message: Option<std.ffi.CStr>,
+    ) = "vasa_wk_mbox_reject_uri"
+
+    @target(os: "macos")
+    fn vasa_wk_mbox_eval_js(
+        mbox: Option<std.ffi.MutPtr<()>>,
+        script: Option<std.ffi.CStr>,
+        len: u64,
+    ) = "vasa_wk_mbox_eval_js"
+
+    @target(os: "macos")
+    fn vasa_wk_mbox_eval_js_for_nav(
+        mbox: Option<std.ffi.MutPtr<()>>,
+        expected_nav_id: u64,
+        script: Option<std.ffi.CStr>,
+        len: u64,
+    ) = "vasa_wk_mbox_eval_js_for_nav"
+
+    @target(os: "macos")
+    fn vasa_wk_mbox_pump_async(mbox: Option<std.ffi.MutPtr<()>>) -> i32 = "vasa_wk_mbox_pump_async"
+
+    @target(os: "macos")
+    fn vasa_wk_pump_events(blocking: i32) = "vasa_wk_pump_events"
+
+    @target(os: "macos")
+    fn vasa_wk_loop_new() -> Option<std.ffi.MutPtr<()>> = "vasa_wk_loop_new"
+
+    @target(os: "macos")
+    fn vasa_wk_loop_free(loop_ptr: Option<std.ffi.MutPtr<()>>) = "vasa_wk_loop_free"
+
+    @target(os: "macos")
+    fn vasa_wk_loop_attach(
+        loop_ptr: Option<std.ffi.MutPtr<()>>,
+        mbox: Option<std.ffi.MutPtr<()>>,
+    ) -> u64 = "vasa_wk_loop_attach"
+
+    @target(os: "macos")
+    fn vasa_wk_loop_window_mbox(
+        loop_ptr: Option<std.ffi.MutPtr<()>>,
+        window_id: u64,
+    ) -> Option<std.ffi.MutPtr<()>> = "vasa_wk_loop_window_mbox"
+
+    @target(os: "macos")
+    fn vasa_wk_loop_close_window(
+        loop_ptr: Option<std.ffi.MutPtr<()>>,
+        window_id: u64,
+    ) -> i32 = "vasa_wk_loop_close_window"
+
+    @target(os: "macos")
+    fn vasa_wk_loop_discard_window(
+        loop_ptr: Option<std.ffi.MutPtr<()>>,
+        window_id: u64,
+    ) -> i32 = "vasa_wk_loop_discard_window"
+
+    @target(os: "macos")
+    fn vasa_wk_loop_window_count(loop_ptr: Option<std.ffi.Ptr<()>>) -> u64 = "vasa_wk_loop_window_count"
+
+    @target(os: "macos")
+    fn vasa_wk_loop_pump_async(loop_ptr: Option<std.ffi.MutPtr<()>>) -> i32 = "vasa_wk_loop_pump_async"
+
+    @target(os: "macos")
+    fn vasa_wk_loop_poll_evt(
+        loop_ptr: Option<std.ffi.MutPtr<()>>,
+        @ptr mut out_window_id: [u64],
+        @ptr mut out_kind: [i32],
+        @ptr mut out_arg0: [i32],
+        @ptr mut out_arg1: [i32],
+    ) -> i32 = "vasa_wk_loop_poll_evt"
+}

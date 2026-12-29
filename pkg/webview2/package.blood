@@ -1,0 +1,19 @@
+/// `vasa.webview2`: Windows Win32 + Microsoft Edge `WebView2` platform backend for `vasa`.
+Package {
+    name: "vasa.webview2"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "vasa.core" }
+        Dep { name: "vasa.runtime" }
+    ]
+    ffi: Ffi {
+        symbols: ["vasa_wv2_*"]
+        windows: Link {
+            c_sources: ["bridge_win.c"]
+            c_flags: ["-std=c11", "-Wall", "-Wextra", "-DWIN32_LEAN_AND_MEAN", "-DUNICODE", "-D_UNICODE"]
+            libs: ["user32", "ole32", "oleaut32", "shell32", "shlwapi", "advapi32", "gdi32"]
+        }
+    }
+}

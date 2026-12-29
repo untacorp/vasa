@@ -1,4 +1,4 @@
 Workspace {
     toolchain: "0.0.25"
-    members: ["pkg/core", "pkg/webkit", "app/vasa", "examples/hello_vasa"]
+    members: ["pkg/core", "pkg/runtime", "pkg/webkit", "pkg/wkwebview", "pkg/webview2", "app/vasa", "examples/hello_vasa"]
 }

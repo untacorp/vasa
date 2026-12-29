@@ -1,0 +1,1005 @@
+/// Cross-platform WebView host service (`Fake` headless & OS backend adapter contract)
+/// with custom `vasa://` protocol serving, origin+nav+token-checked IPC, and safe `Arena` scoping.
+namespace vasa.runtime
+
+/// Events yielded by the single-window WebView host event pump.
+pub enum HostEvent {
+    UriRequest(str)
+    NavigationRequest(vasa.core.NavigationRequest)
+    Ipc(vasa.core.IpcMessage)
+    Closed
+}
+
+/// Event kinds yielded by the multi-window host event loop.
+pub enum HostLoopEventKind {
+    UriRequest(str)
+    NavigationRequest(vasa.core.NavigationRequest)
+    Ipc(vasa.core.IpcMessage)
+    Window(vasa.core.WindowEvent)
+}
+
+/// A window-attributed event delivered by `WebViewHost.loop_next_event`.
+pub struct HostLoopEvent {
+    pub window_id: vasa.core.WindowId
+    pub kind: HostLoopEventKind
+}
+
+/// Opaque session handle for a `WebViewHost` window (`Fake` ID or live `GtkWebKit` handle table ID).
+@derive(Copy)
+pub struct WindowHandle {
+    pub id: vasa.core.WindowId
+    priv mbox_handle: u64
+}
+
+/// Wraps an OS backend session identifier into an opaque `WindowHandle`.
+pub fn WindowHandle.native(id: vasa.core.WindowId, mbox_handle: u64) -> WindowHandle {
+    WindowHandle { id, mbox_handle }
+}
+
+/// Extracts the raw backend handle identifier stored inside `WindowHandle`.
+pub fn WindowHandle.native_handle(handle: WindowHandle) -> u64 {
+    handle.mbox_handle
+}
+
+/// Returns an intentionally invalid window handle for null/error testing.
+pub fn WindowHandle.invalid() -> WindowHandle {
+    WindowHandle {
+        id: vasa.core.WindowId { raw: std.u64.MAX },
+        mbox_handle: 0u64,
+    }
+}
+
+pub service WebViewHost {
+    fn open(config: vasa.core.WindowConfig) -> WindowHandle fails { vasa.core.Error }
+    fn load(handle: WindowHandle, content: vasa.core.ContentSource) fails { vasa.core.Error }
+    fn current_uri(handle: WindowHandle) -> str fails { vasa.core.Error }
+    fn set_allowed_origins(handle: WindowHandle, policy: view vasa.core.CapabilityPolicy) fails { vasa.core.Error }
+    fn set_nav_intercept(handle: WindowHandle, enabled: bool) fails { vasa.core.Error }
+    fn resolve_navigation(handle: WindowHandle, decision: vasa.core.NavigationDecision) fails { vasa.core.Error }
+    fn eval_js(handle: WindowHandle, script: str) fails { vasa.core.Error }
+    fn eval_js_for_nav(
+        handle: WindowHandle,
+        expected_nav_id: u64,
+        expected_origin: str,
+        script: str,
+    ) fails { vasa.core.Error }
+    fn next_event(handle: WindowHandle) -> HostEvent fails { vasa.core.Error }
+    fn reply_uri(handle: WindowHandle, move response: vasa.core.AssetResponse) fails { vasa.core.Error }
+    fn set_title(handle: WindowHandle, title: str) fails { vasa.core.Error }
+    fn set_size(handle: WindowHandle, width: i32, height: i32) fails { vasa.core.Error }
+    fn set_min_size(handle: WindowHandle, min_width: Option<i32>, min_height: Option<i32>) fails { vasa.core.Error }
+    fn set_resizable(handle: WindowHandle, resizable: bool) fails { vasa.core.Error }
+    fn set_decorations(handle: WindowHandle, decorations: bool) fails { vasa.core.Error }
+    fn set_fullscreen(handle: WindowHandle, fullscreen: bool) fails { vasa.core.Error }
+    fn set_visible(handle: WindowHandle, visible: bool) fails { vasa.core.Error }
+    fn focus(handle: WindowHandle) fails { vasa.core.Error }
+    fn current_size(handle: WindowHandle) -> (i32, i32) fails { vasa.core.Error }
+    fn close(handle: WindowHandle)
+
+    fn loop_new() -> Option<std.ffi.MutPtr<()>> fails { vasa.core.Error }
+    fn loop_open_window(loop_handle: Option<std.ffi.MutPtr<()>>, config: vasa.core.WindowConfig) -> WindowHandle fails { vasa.core.Error }
+    fn loop_next_event(loop_handle: Option<std.ffi.MutPtr<()>>) -> Option<HostLoopEvent> fails { vasa.core.Error }
+    fn loop_close_window(loop_handle: Option<std.ffi.MutPtr<()>>, window_id: vasa.core.WindowId)
+    fn loop_discard_window(loop_handle: Option<std.ffi.MutPtr<()>>, window_id: vasa.core.WindowId)
+    fn loop_window_count(loop_handle: Option<std.ffi.MutPtr<()>>) -> u64
+    fn loop_free(loop_handle: Option<std.ffi.MutPtr<()>>)
+}
+
+/// Headless per-window state tracked inside `FakeHostState.windows`.
+pub struct FakeWindowState {
+    pub id: u64
+    pub title: str
+    pub width: i32
+    pub height: i32
+    pub min_width: Option<i32> = .None
+    pub min_height: Option<i32> = .None
+    pub resizable: bool = true
+    pub decorations: bool = true
+    pub fullscreen: bool = false
+    pub visible: bool = true
+    pub focused: bool = true
+    pub loaded_sources: Vec<str> = []
+    pub evaled_scripts: Vec<str> = []
+    pub uri_responses: Vec<vasa.core.AssetResponse> = []
+    pub allowed_origin_patterns: Option<str> = .Some("vasa://localhost/*")
+    pub nav_intercept: bool = false
+    pub pending_nav: Option<vasa.core.NavigationRequest> = .None
+    pub nav_decisions: Vec<(str, vasa.core.NavigationDecision)> = []
+    pub current_uri: str = ""
+    pub nav_id: u64 = 1u64
+    pub closed: bool = false
+}
+
+pub struct FakeHostState {
+    pub title: str = ""
+    pub width: i32 = 800
+    pub height: i32 = 600
+    pub min_width: Option<i32> = .None
+    pub min_height: Option<i32> = .None
+    pub resizable: bool = true
+    pub decorations: bool = true
+    pub fullscreen: bool = false
+    pub visible: bool = true
+    pub focused: bool = true
+    pub opened_titles: Vec<str> = []
+    pub loaded_sources: Vec<str> = []
+    pub evaled_scripts: Vec<str> = []
+    pub uri_requests: Vec<str> = []
+    pub uri_responses: Vec<vasa.core.AssetResponse> = []
+    pub allowed_origin_patterns: Option<str> = .Some("vasa://localhost/*")
+    pub nav_intercept: bool = false
+    pub nav_requests: Vec<vasa.core.NavigationRequest> = []
+    pub pending_nav: Option<vasa.core.NavigationRequest> = .None
+    pub nav_decisions: Vec<(str, vasa.core.NavigationDecision)> = []
+    pub incoming_ipc: Vec<str> = []
+    pub incoming_messages: Vec<vasa.core.IpcMessage> = []
+    pub current_uri: str = ""
+    pub nav_id: u64 = 1u64
+    pub closed: bool = false
+    pub windows: Map<u64, FakeWindowState> = Map.new()
+    pub next_window_id: u64 = 1u64
+    pub loop_events: Vec<HostLoopEvent> = []
+}
+
+priv fn pop_first_owned<T>(mut items: Vec<T>) -> Option<T> {
+    if items.len() == 0 {
+        return .None
+    }
+    items.reverse()
+    let head = (try items.pop()).ok()
+    items.reverse()
+    head
+}
+
+pub fn origin_to_pattern(raw: str) -> str {
+    let norm = vasa.core.extract_origin(raw)
+    if norm.is_empty() {
+        return ""
+    }
+    let sep = norm.find("://") catch { std.NotFound => return "" }
+    let scheme: view str = norm[0..sep]
+    let auth: view str = norm[(sep + 3)..norm.len()]
+    let host: view str = if auth.starts_with("[") {
+        let br = ("${auth}").find("]") catch { std.NotFound => return "" }
+        auth[0..(br + 1)]
+    } else if (try ("${auth}").find(":")).ok() is .Some(c) {
+        auth[0..c]
+    } else {
+        auth[0..auth.len()]
+    }
+    "${scheme}://${host}/*"
+}
+
+pub fn policy_allow_patterns_nl(policy: view vasa.core.CapabilityPolicy) -> Option<str> {
+    if policy.allow_all_origins {
+        return .None
+    }
+    let pats: Vec<str> = []
+    for o in policy.allowed_origins {
+        let pat = origin_to_pattern(o)
+        if !pat.is_empty() {
+            pats.push(pat)
+        }
+    }
+    .Some(std.text.join(pats, "\n"))
+}
+
+/// Returns normalized `scheme://host[:port]` origins separated by newlines for macOS/Windows origin checks.
+pub fn policy_allowed_origins_nl(policy: view vasa.core.CapabilityPolicy) -> Option<str> {
+    if policy.allow_all_origins {
+        return .None
+    }
+    let origins: Vec<str> = []
+    for o in policy.allowed_origins {
+        let norm = vasa.core.extract_origin(o)
+        if !norm.is_empty() {
+            origins.push(norm)
+        }
+    }
+    .Some(std.text.join(origins, "\n"))
+}
+
+priv fn fake_record_load(
+    content: vasa.core.ContentSource,
+    mut nav_id: u64,
+    mut current_uri: str,
+    mut loaded_sources: Vec<str>,
+) {
+    nav_id += 1
+    // Mirror WebKitGTK faithfully: `load_html` sets active URI to `about:blank`.
+    let label = match content {
+        .Html(h) => {
+            current_uri = "about:blank"
+            "html:${h}"
+        }
+        .Uri(u) => {
+            current_uri = u.clone()
+            "uri:${u}"
+        }
+    }
+    loaded_sources.push(label)
+}
+
+priv fn fake_resolve_nav(
+    decision: vasa.core.NavigationDecision,
+    mut pending_nav: Option<vasa.core.NavigationRequest>,
+    mut nav_decisions: Vec<(str, vasa.core.NavigationDecision)>,
+    mut current_uri: str,
+    mut nav_id: u64,
+) {
+    if pending_nav is .Some(req) {
+        let final_dec = if (decision is .OpenExternal) && !vasa.core.is_safe_external_uri(req.uri) {
+            vasa.core.NavigationDecision.Deny
+        } else {
+            decision
+        }
+        nav_decisions.push((req.uri.clone(), final_dec))
+        if (final_dec is .Allow) && (req.kind is .Navigation) {
+            current_uri = req.uri.clone()
+            nav_id += 1
+        }
+        pending_nav = .None
+    }
+}
+
+priv fn fake_eval_checked(
+    expected_nav_id: u64,
+    expected_origin: str,
+    nav_id: u64,
+    current_uri: str,
+    script: str,
+    mut evaled_scripts: Vec<str>,
+) {
+    if expected_nav_id != 0u64 && nav_id != expected_nav_id {
+        return
+    }
+    if !expected_origin.is_empty() && vasa.core.extract_origin(current_uri) != expected_origin {
+        return
+    }
+    evaled_scripts.push(script.clone())
+}
+
+pub layer WebViewHost.Fake(state: std.sync.Shared<std.sync.Mutex<FakeHostState>>): WebViewHost {
+    fn open(config: vasa.core.WindowConfig) -> WindowHandle fails { vasa.core.Error } {
+        config.validate()?
+        state.with_mutex { mut st =>
+            st.closed = false
+            st.title = config.title.clone()
+            st.width = config.width
+            st.height = config.height
+            st.min_width = config.min_width
+            st.min_height = config.min_height
+            st.resizable = config.resizable
+            st.decorations = config.decorations
+            st.fullscreen = config.fullscreen
+            st.visible = config.visible
+            st.focused = config.visible
+            st.opened_titles.push(config.title.clone())
+        }
+        WindowHandle { id: vasa.core.WindowId { raw: 0u64 }, mbox_handle: 0u64 }
+    }
+
+    fn load(handle: WindowHandle, content: vasa.core.ContentSource) fails { vasa.core.Error } {
+        if handle.id.raw == std.u64.MAX {
+            fail .Platform { message: "invalid WebView session handle" }
+        }
+        match content {
+            .Html(h) => validate_no_nul(h)?
+            .Uri(u) => validate_no_nul(u)?
+        }
+        let is_closed = state.with_mutex { mut st =>
+            if handle.id.raw == 0u64 {
+                if st.closed {
+                    return true
+                }
+                fake_record_load(content, mut st.nav_id, mut st.current_uri, mut st.loaded_sources)
+                return false
+            }
+            let .Some(w) = st.windows.remove(handle.id.raw) else { return true }
+            if w.closed {
+                st.windows.insert(handle.id.raw, move w)
+                return true
+            }
+            fake_record_load(content, mut w.nav_id, mut w.current_uri, mut w.loaded_sources)
+            st.windows.insert(handle.id.raw, move w)
+            false
+        }
+        if is_closed {
+            fail .Platform { message: "invalid WebView session handle" }
+        }
+    }
+
+    fn current_uri(handle: WindowHandle) -> str fails { vasa.core.Error } {
+        if handle.id.raw == std.u64.MAX {
+            fail .Platform { message: "invalid WebView session handle" }
+        }
+        let (closed, uri) = state.with_mutex { st =>
+            if handle.id.raw == 0u64 {
+                return (st.closed, st.current_uri.clone())
+            }
+            match st.windows.get_view(handle.id.raw) {
+                .Some(w) => (w.closed, w.current_uri.clone())
+                .None => (true, "")
+            }
+        }
+        if closed {
+            fail .Platform { message: "invalid WebView session handle" }
+        }
+        uri
+    }
+
+    fn set_allowed_origins(handle: WindowHandle, policy: view vasa.core.CapabilityPolicy) fails { vasa.core.Error } {
+        if handle.id.raw == std.u64.MAX {
+            fail .Platform { message: "invalid WebView session handle" }
+        }
+        let pats = policy_allow_patterns_nl(policy)
+        let is_closed = state.with_mutex { mut st =>
+            if handle.id.raw == 0u64 {
+                if st.closed {
+                    return true
+                }
+                st.allowed_origin_patterns = pats
+                return false
+            }
+            let .Some(w) = st.windows.remove(handle.id.raw) else { return true }
+            if w.closed {
+                st.windows.insert(handle.id.raw, move w)
+                return true
+            }
+            w.allowed_origin_patterns = pats
+            st.windows.insert(handle.id.raw, move w)
+            false
+        }
+        if is_closed {
+            fail .Platform { message: "invalid WebView session handle" }
+        }
+    }
+
+    fn set_nav_intercept(handle: WindowHandle, enabled: bool) fails { vasa.core.Error } {
+        if handle.id.raw == std.u64.MAX {
+            fail .Platform { message: "invalid WebView session handle" }
+        }
+        let is_closed = state.with_mutex { mut st =>
+            if handle.id.raw == 0u64 {
+                if st.closed {
+                    return true
+                }
+                st.nav_intercept = enabled
+                return false
+            }
+            let .Some(w) = st.windows.remove(handle.id.raw) else { return true }
+            if w.closed {
+                st.windows.insert(handle.id.raw, move w)
+                return true
+            }
+            w.nav_intercept = enabled
+            st.windows.insert(handle.id.raw, move w)
+            false
+        }
+        if is_closed {
+            fail .Platform { message: "invalid WebView session handle" }
+        }
+    }
+
+    fn resolve_navigation(handle: WindowHandle, decision: vasa.core.NavigationDecision) fails { vasa.core.Error } {
+        if handle.id.raw == std.u64.MAX {
+            fail .Platform { message: "invalid WebView session handle" }
+        }
+        let is_closed = state.with_mutex { mut st =>
+            if handle.id.raw == 0u64 {
+                if st.closed {
+                    return true
+                }
+                fake_resolve_nav(
+                    decision,
+                    mut st.pending_nav,
+                    mut st.nav_decisions,
+                    mut st.current_uri,
+                    mut st.nav_id,
+                )
+                return false
+            }
+            let .Some(w) = st.windows.remove(handle.id.raw) else { return true }
+            if w.closed {
+                st.windows.insert(handle.id.raw, move w)
+                return true
+            }
+            fake_resolve_nav(
+                decision,
+                mut w.pending_nav,
+                mut w.nav_decisions,
+                mut w.current_uri,
+                mut w.nav_id,
+            )
+            st.windows.insert(handle.id.raw, move w)
+            false
+        }
+        if is_closed {
+            fail .Platform { message: "invalid WebView session handle" }
+        }
+    }
+
+    fn eval_js(handle: WindowHandle, script: str) fails { vasa.core.Error } {
+        if handle.id.raw == std.u64.MAX {
+            fail .Platform { message: "invalid WebView session handle" }
+        }
+        let is_closed = state.with_mutex { mut st =>
+            if handle.id.raw == 0u64 {
+                if st.closed {
+                    return true
+                }
+                st.evaled_scripts.push(script.clone())
+                return false
+            }
+            let .Some(w) = st.windows.remove(handle.id.raw) else { return true }
+            if w.closed {
+                st.windows.insert(handle.id.raw, move w)
+                return true
+            }
+            w.evaled_scripts.push(script.clone())
+            st.windows.insert(handle.id.raw, move w)
+            false
+        }
+        if is_closed {
+            fail .Platform { message: "invalid WebView session handle" }
+        }
+    }
+
+    fn eval_js_for_nav(
+        handle: WindowHandle,
+        expected_nav_id: u64,
+        expected_origin: str,
+        script: str,
+    ) fails { vasa.core.Error } {
+        if handle.id.raw == std.u64.MAX {
+            fail .Platform { message: "invalid WebView session handle" }
+        }
+        let is_closed = state.with_mutex { mut st =>
+            if handle.id.raw == 0u64 {
+                if st.closed {
+                    return true
+                }
+                fake_eval_checked(
+                    expected_nav_id,
+                    expected_origin,
+                    st.nav_id,
+                    st.current_uri,
+                    script,
+                    mut st.evaled_scripts,
+                )
+                return false
+            }
+            let .Some(w) = st.windows.remove(handle.id.raw) else { return true }
+            if w.closed {
+                st.windows.insert(handle.id.raw, move w)
+                return true
+            }
+            fake_eval_checked(
+                expected_nav_id,
+                expected_origin,
+                w.nav_id,
+                w.current_uri,
+                script,
+                mut w.evaled_scripts,
+            )
+            st.windows.insert(handle.id.raw, move w)
+            false
+        }
+        if is_closed {
+            fail .Platform { message: "invalid WebView session handle" }
+        }
+    }
+
+    fn next_event(_handle: WindowHandle) -> HostEvent fails { vasa.core.Error } {
+        state.with_mutex { mut st =>
+            if st.closed {
+                return .Closed
+            }
+            if pop_first_owned(mut st.uri_requests) is .Some(uri) {
+                return .UriRequest(uri)
+            }
+            if st.nav_intercept {
+                if pop_first_owned(mut st.nav_requests) is .Some(req) {
+                    st.pending_nav = .Some(req.clone())
+                    return .NavigationRequest(req)
+                }
+            }
+            if pop_first_owned(mut st.incoming_messages) is .Some(msg) {
+                return .Ipc(msg)
+            }
+            if pop_first_owned(mut st.incoming_ipc) is .Some(raw_json) {
+                return .Ipc(vasa.core.IpcMessage {
+                    raw_json,
+                    origin_uri: st.current_uri.clone(),
+                    nav_id: st.nav_id,
+                })
+            }
+            .Closed
+        }
+    }
+
+    fn reply_uri(handle: WindowHandle, move response: vasa.core.AssetResponse) fails { vasa.core.Error } {
+        if handle.id.raw == std.u64.MAX {
+            fail .Platform { message: "invalid WebView session handle" }
+        }
+        let is_closed = state.with_mutex { mut st =>
+            if handle.id.raw == 0u64 {
+                if st.closed {
+                    return true
+                }
+                st.uri_responses.push(move response)
+                return false
+            }
+            let .Some(w) = st.windows.remove(handle.id.raw) else { return true }
+            if w.closed {
+                st.windows.insert(handle.id.raw, move w)
+                return true
+            }
+            w.uri_responses.push(move response)
+            st.windows.insert(handle.id.raw, move w)
+            false
+        }
+        if is_closed {
+            fail .Platform { message: "invalid WebView session handle" }
+        }
+    }
+
+    fn set_title(handle: WindowHandle, title: str) fails { vasa.core.Error } {
+        if handle.id.raw == std.u64.MAX {
+            fail .Platform { message: "invalid WebView session handle" }
+        }
+        validate_no_nul(title)?
+        let is_closed = state.with_mutex { mut st =>
+            if handle.id.raw == 0u64 {
+                if st.closed {
+                    return true
+                }
+                st.title = title.clone()
+                return false
+            }
+            let .Some(w) = st.windows.remove(handle.id.raw) else { return true }
+            if w.closed {
+                st.windows.insert(handle.id.raw, move w)
+                return true
+            }
+            w.title = title.clone()
+            st.windows.insert(handle.id.raw, move w)
+            false
+        }
+        if is_closed {
+            fail .Platform { message: "invalid WebView session handle" }
+        }
+    }
+
+    fn set_size(handle: WindowHandle, width: i32, height: i32) fails { vasa.core.Error } {
+        if handle.id.raw == std.u64.MAX {
+            fail .Platform { message: "invalid WebView session handle" }
+        }
+        if width <= 0 || height <= 0 {
+            fail .Config { message: "window dimensions must be positive" }
+        }
+        let is_closed = state.with_mutex { mut st =>
+            if handle.id.raw == 0u64 {
+                if st.closed {
+                    return true
+                }
+                st.width = width
+                st.height = height
+                return false
+            }
+            let .Some(w) = st.windows.remove(handle.id.raw) else { return true }
+            if w.closed {
+                st.windows.insert(handle.id.raw, move w)
+                return true
+            }
+            let clamped_w = match w.min_width {
+                .Some(mw) => if width < mw { mw } else { width }
+                .None => width
+            }
+            let clamped_h = match w.min_height {
+                .Some(mh) => if height < mh { mh } else { height }
+                .None => height
+            }
+            let changed = w.width != clamped_w || w.height != clamped_h
+            w.width = clamped_w
+            w.height = clamped_h
+            st.windows.insert(handle.id.raw, move w)
+            if changed {
+                st.loop_events.push(HostLoopEvent {
+                    window_id: handle.id,
+                    kind: .Window(.Resized { width: clamped_w, height: clamped_h }),
+                })
+            }
+            false
+        }
+        if is_closed {
+            fail .Platform { message: "invalid WebView session handle" }
+        }
+    }
+
+    fn set_min_size(handle: WindowHandle, min_width: Option<i32>, min_height: Option<i32>) fails { vasa.core.Error } {
+        if handle.id.raw == std.u64.MAX {
+            fail .Platform { message: "invalid WebView session handle" }
+        }
+        if min_width is .Some(mw) {
+            if mw <= 0 {
+                fail .Config { message: "minimum window width must be positive" }
+            }
+        }
+        if min_height is .Some(mh) {
+            if mh <= 0 {
+                fail .Config { message: "minimum window height must be positive" }
+            }
+        }
+        let is_closed = state.with_mutex { mut st =>
+            if handle.id.raw == 0u64 {
+                if st.closed {
+                    return true
+                }
+                st.min_width = min_width
+                st.min_height = min_height
+                return false
+            }
+            let .Some(w) = st.windows.remove(handle.id.raw) else { return true }
+            if w.closed {
+                st.windows.insert(handle.id.raw, move w)
+                return true
+            }
+            w.min_width = min_width
+            w.min_height = min_height
+            st.windows.insert(handle.id.raw, move w)
+            false
+        }
+        if is_closed {
+            fail .Platform { message: "invalid WebView session handle" }
+        }
+    }
+
+    fn set_resizable(handle: WindowHandle, resizable: bool) fails { vasa.core.Error } {
+        if handle.id.raw == std.u64.MAX {
+            fail .Platform { message: "invalid WebView session handle" }
+        }
+        let is_closed = state.with_mutex { mut st =>
+            if handle.id.raw == 0u64 {
+                if st.closed {
+                    return true
+                }
+                st.resizable = resizable
+                return false
+            }
+            let .Some(w) = st.windows.remove(handle.id.raw) else { return true }
+            if w.closed {
+                st.windows.insert(handle.id.raw, move w)
+                return true
+            }
+            w.resizable = resizable
+            st.windows.insert(handle.id.raw, move w)
+            false
+        }
+        if is_closed {
+            fail .Platform { message: "invalid WebView session handle" }
+        }
+    }
+
+    fn set_decorations(handle: WindowHandle, decorations: bool) fails { vasa.core.Error } {
+        if handle.id.raw == std.u64.MAX {
+            fail .Platform { message: "invalid WebView session handle" }
+        }
+        let is_closed = state.with_mutex { mut st =>
+            if handle.id.raw == 0u64 {
+                if st.closed {
+                    return true
+                }
+                st.decorations = decorations
+                return false
+            }
+            let .Some(w) = st.windows.remove(handle.id.raw) else { return true }
+            if w.closed {
+                st.windows.insert(handle.id.raw, move w)
+                return true
+            }
+            w.decorations = decorations
+            st.windows.insert(handle.id.raw, move w)
+            false
+        }
+        if is_closed {
+            fail .Platform { message: "invalid WebView session handle" }
+        }
+    }
+
+    fn set_fullscreen(handle: WindowHandle, fullscreen: bool) fails { vasa.core.Error } {
+        if handle.id.raw == std.u64.MAX {
+            fail .Platform { message: "invalid WebView session handle" }
+        }
+        let is_closed = state.with_mutex { mut st =>
+            if handle.id.raw == 0u64 {
+                if st.closed {
+                    return true
+                }
+                st.fullscreen = fullscreen
+                return false
+            }
+            let .Some(w) = st.windows.remove(handle.id.raw) else { return true }
+            if w.closed {
+                st.windows.insert(handle.id.raw, move w)
+                return true
+            }
+            w.fullscreen = fullscreen
+            st.windows.insert(handle.id.raw, move w)
+            false
+        }
+        if is_closed {
+            fail .Platform { message: "invalid WebView session handle" }
+        }
+    }
+
+    fn set_visible(handle: WindowHandle, visible: bool) fails { vasa.core.Error } {
+        if handle.id.raw == std.u64.MAX {
+            fail .Platform { message: "invalid WebView session handle" }
+        }
+        let is_closed = state.with_mutex { mut st =>
+            if handle.id.raw == 0u64 {
+                if st.closed {
+                    return true
+                }
+                st.visible = visible
+                return false
+            }
+            let .Some(w) = st.windows.remove(handle.id.raw) else { return true }
+            if w.closed {
+                st.windows.insert(handle.id.raw, move w)
+                return true
+            }
+            let was_focused = w.focused
+            w.visible = visible
+            if !visible && was_focused {
+                w.focused = false
+            }
+            st.windows.insert(handle.id.raw, move w)
+            if !visible && was_focused {
+                st.loop_events.push(HostLoopEvent {
+                    window_id: handle.id,
+                    kind: .Window(.Focused(false)),
+                })
+            }
+            false
+        }
+        if is_closed {
+            fail .Platform { message: "invalid WebView session handle" }
+        }
+    }
+
+    fn focus(handle: WindowHandle) fails { vasa.core.Error } {
+        if handle.id.raw == std.u64.MAX {
+            fail .Platform { message: "invalid WebView session handle" }
+        }
+        let is_closed = state.with_mutex { mut st =>
+            if handle.id.raw == 0u64 {
+                if st.closed {
+                    return true
+                }
+                st.visible = true
+                st.focused = true
+                return false
+            }
+            let .Some(w) = st.windows.remove(handle.id.raw) else { return true }
+            if w.closed {
+                st.windows.insert(handle.id.raw, move w)
+                return true
+            }
+            let was_focused = w.focused
+            w.visible = true
+            w.focused = true
+            st.windows.insert(handle.id.raw, move w)
+            if !was_focused {
+                st.loop_events.push(HostLoopEvent {
+                    window_id: handle.id,
+                    kind: .Window(.Focused(true)),
+                })
+            }
+            false
+        }
+        if is_closed {
+            fail .Platform { message: "invalid WebView session handle" }
+        }
+    }
+
+    fn current_size(handle: WindowHandle) -> (i32, i32) fails { vasa.core.Error } {
+        if handle.id.raw == std.u64.MAX {
+            fail .Platform { message: "invalid WebView session handle" }
+        }
+        let (closed, sz) = state.with_mutex { st =>
+            if handle.id.raw == 0u64 {
+                return (st.closed, (st.width, st.height))
+            }
+            match st.windows.get_view(handle.id.raw) {
+                .Some(w) => (w.closed, (w.width, w.height))
+                .None => (true, (0, 0))
+            }
+        }
+        if closed {
+            fail .Platform { message: "invalid WebView session handle" }
+        }
+        sz
+    }
+
+    fn close(handle: WindowHandle) {
+        if handle.id.raw == std.u64.MAX {
+            return
+        }
+        state.with_mutex { mut st =>
+            if handle.id.raw == 0u64 {
+                st.closed = true
+                return
+            }
+            if st.windows.remove(handle.id.raw) is .Some(w) {
+                w.closed = true
+                st.windows.insert(handle.id.raw, move w)
+            }
+        }
+    }
+
+    fn loop_new() -> Option<std.ffi.MutPtr<()>> fails { vasa.core.Error } {
+        .None
+    }
+
+    fn loop_open_window(_loop_handle: Option<std.ffi.MutPtr<()>>, config: vasa.core.WindowConfig) -> WindowHandle fails { vasa.core.Error } {
+        config.validate()?
+        let id = state.with_mutex { mut st =>
+            let wid = st.next_window_id
+            st.next_window_id += 1
+            let win_st = FakeWindowState {
+                id: wid,
+                title: config.title.clone(),
+                width: config.width,
+                height: config.height,
+                min_width: config.min_width,
+                min_height: config.min_height,
+                resizable: config.resizable,
+                decorations: config.decorations,
+                fullscreen: config.fullscreen,
+                visible: config.visible,
+                focused: config.visible,
+            }
+            st.windows.insert(wid, move win_st)
+            st.opened_titles.push(config.title.clone())
+            wid
+        }
+        WindowHandle { id: vasa.core.WindowId { raw: id }, mbox_handle: 0u64 }
+    }
+
+    fn loop_next_event(_loop_handle: Option<std.ffi.MutPtr<()>>) -> Option<HostLoopEvent> fails { vasa.core.Error } {
+        state.with_mutex { mut st =>
+            loop {
+                let .Some(evt) = pop_first_owned(mut st.loop_events) else { return .None }
+                let HostLoopEvent { window_id: wid_val, kind } = evt
+                let wid = wid_val.raw
+                let is_destroyed = kind is .Window(.Destroyed)
+                let .Some(w) = st.windows.remove(wid) else {
+                    if is_destroyed {
+                        return .Some(HostLoopEvent { window_id: wid_val, kind })
+                    }
+                    continue
+                }
+                if w.closed && !is_destroyed {
+                    st.windows.insert(wid, move w)
+                    continue
+                }
+                match kind {
+                    .NavigationRequest(req) => {
+                        if !w.nav_intercept {
+                            st.windows.insert(wid, move w)
+                            continue
+                        }
+                        w.pending_nav = .Some(req.clone())
+                        st.windows.insert(wid, move w)
+                        return .Some(HostLoopEvent { window_id: wid_val, kind: .NavigationRequest(req) })
+                    }
+                    .Window(win_evt) => {
+                        match win_evt {
+                            .Resized { width, height } => {
+                                w.width = width
+                                w.height = height
+                            }
+                            .Focused(f) => {
+                                w.focused = f
+                            }
+                            .Destroyed => {
+                                w.closed = true
+                            }
+                            .CloseRequested => {}
+                        }
+                        st.windows.insert(wid, move w)
+                        return .Some(HostLoopEvent { window_id: wid_val, kind: .Window(win_evt) })
+                    }
+                    other => {
+                        st.windows.insert(wid, move w)
+                        return .Some(HostLoopEvent { window_id: wid_val, kind: other })
+                    }
+                }
+            }
+        }
+    }
+
+    fn loop_close_window(_loop_handle: Option<std.ffi.MutPtr<()>>, window_id: vasa.core.WindowId) {
+        state.with_mutex { mut st =>
+            if st.windows.remove(window_id.raw) is .Some(w) {
+                if !w.closed {
+                    w.closed = true
+                    st.windows.insert(window_id.raw, move w)
+                    st.loop_events.push(HostLoopEvent {
+                        window_id,
+                        kind: .Window(.Destroyed),
+                    })
+                } else {
+                    st.windows.insert(window_id.raw, move w)
+                }
+            }
+        }
+    }
+
+    fn loop_discard_window(_loop_handle: Option<std.ffi.MutPtr<()>>, window_id: vasa.core.WindowId) {
+        state.with_mutex { mut st =>
+            let _ = st.windows.remove(window_id.raw)
+        }
+    }
+
+    fn loop_window_count(_loop_handle: Option<std.ffi.MutPtr<()>>) -> u64 {
+        state.with_mutex { st =>
+            let count = 0u64
+            for w in st.windows.values_view() {
+                if !w.closed {
+                    count += 1
+                }
+            }
+            count
+        }
+    }
+
+    fn loop_free(_loop_handle: Option<std.ffi.MutPtr<()>>) {
+        state.with_mutex { mut st =>
+            for k in st.windows.keys() {
+                if st.windows.remove(k) is .Some(w) {
+                    w.closed = true
+                    st.windows.insert(k, move w)
+                }
+            }
+        }
+    }
+}
+
+
+/// Fails with `Error.Platform` if `s` contains an interior NUL byte.
+pub fn validate_no_nul(s: str) fails { vasa.core.Error } {
+    for b in std.bytes.of_str(s) {
+        if b == 0u8 {
+            fail .Platform { message: "string contains embedded NUL byte" }
+        }
+    }
+}
+
+/// Converts a Blood `str` to a NUL-terminated `CStr` inside an active `std.mem.Arena`.
+pub fn to_cstr(s: str) -> std.ffi.CStr needs { std.mem.Arena } fails { vasa.core.Error } {
+    std.ffi.CStr.from_str(s) catch {
+        std.Malformed => fail .Platform { message: "string contains embedded NUL byte" }
+    }
+}
+
+/// Decodes `copied` bytes from a C copy buffer into owned UTF-8 `str`.
+pub fn decode_copied_utf8(buf: Vec<u8>, copied: i32, context: str) -> str fails { vasa.core.Error } {
+    if copied <= 0 {
+        return ""
+    }
+    std.text.from_utf8(buf.slice(0u64, copied.to_u64())) catch {
+        std.Malformed => fail .IpcDecode { message: context.clone() }
+    }
+}
+
+/// Maps `NavigationDecision` to the cross-backend C bridge integer code (`0=Allow`, `1=Deny`, `2=OpenExternal`).
+pub fn nav_decision_code(decision: vasa.core.NavigationDecision) -> i32 {
+    match decision {
+        .Allow => 0
+        .Deny => 1
+        .OpenExternal => 2
+    }
+}

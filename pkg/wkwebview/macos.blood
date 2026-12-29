@@ -1,0 +1,513 @@
+/// macOS Cocoa + `WKWebView` platform driver implementing `vasa.runtime.WebViewHost`.
+namespace vasa.wkwebview
+
+priv fn read_mbox_token(mbox: std.ffi.MutPtr<()>) -> str needs { vasa.wkwebview.cabi.WKBridgeSys } fails { vasa.core.Error } {
+    let buf = Vec.filled<u8>(64u64, 0u8)
+    let ro = std.ffi.Ptr.as_const(mbox)
+    let n = vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_mbox_copy_token(.Some(ro), mut buf, 64u64)
+    if n != 64 {
+        fail .Platform { message: "failed reading WKWebView IPC session token" }
+    }
+    vasa.runtime.decode_copied_utf8(buf, n, "non-UTF8 IPC token")?
+}
+
+priv fn wk_current_uri(session: Option<std.ffi.MutPtr<()>>) -> str needs { vasa.wkwebview.cabi.WKBridgeSys } fails { vasa.core.Error } {
+    let ro = session.map { move p => std.ffi.Ptr.as_const(p) }
+    if vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_mbox_live(ro) == 0 {
+        fail .Platform { message: "invalid WKWebView session handle" }
+    }
+    let ulen = vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_mbox_current_uri_len(ro)
+    if ulen <= 0 {
+        return ""
+    }
+    let ucap = ulen.to_u64()
+    let buf = Vec.filled<u8>(ucap, 0u8)
+    let copied = vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_mbox_copy_current_uri(ro, mut buf, ucap)
+    vasa.runtime.decode_copied_utf8(buf, copied, "non-UTF8 active URI on WKWebView")?
+}
+
+priv fn wk_require_live_mbox(handle: vasa.runtime.WindowHandle) -> std.ffi.MutPtr<()> needs { vasa.wkwebview.cabi.WKBridgeSys } fails { vasa.core.Error } {
+    let session = vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_handle_mbox(vasa.runtime.WindowHandle.native_handle(handle))
+    let .Some(mbox) = session else {
+        fail .Platform { message: "invalid WKWebView session handle" }
+    }
+    let ro = std.ffi.Ptr.as_const(mbox)
+    if vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_mbox_live(.Some(ro)) == 0 {
+        fail .Platform { message: "invalid WKWebView session handle" }
+    }
+    mbox
+}
+
+priv fn wk_peek_uri_request(
+    session: Option<std.ffi.MutPtr<()>>,
+    ro: Option<std.ffi.Ptr<()>>,
+    uri_len: i32,
+) -> str needs { vasa.wkwebview.cabi.WKBridgeSys } fails { vasa.core.Error } {
+    if uri_len <= 0 {
+        return ""
+    }
+    let cap = uri_len.to_u64()
+    let buf = Vec.filled<u8>(cap, 0u8)
+    let copied = vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_mbox_peek_uri_into(ro, mut buf, cap)
+    if copied < 0 {
+        vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_mbox_reject_uri(session, .Some(c"failed copying URI from WKWebView"))
+        fail .IpcDecode { message: "failed copying URI from WKWebView" }
+    }
+    vasa.runtime.decode_copied_utf8(buf, copied, "non-UTF8 URI received from WKWebView") catch {
+        err => {
+            vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_mbox_reject_uri(session, .Some(c"non-UTF8 URI received from WKWebView"))
+            fail err
+        }
+    }
+}
+
+priv fn wk_peek_nav_request(
+    session: Option<std.ffi.MutPtr<()>>,
+    ro: Option<std.ffi.Ptr<()>>,
+    nav_len: i32,
+) -> vasa.core.NavigationRequest needs { vasa.wkwebview.cabi.WKBridgeSys } fails { vasa.core.Error } {
+    let kind_raw = vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_mbox_peek_nav_kind(ro)
+    if nav_len <= 0 {
+        let kind = if kind_raw == 1 {
+            vasa.core.NavigationKind.NewWindow
+        } else {
+            vasa.core.NavigationKind.Navigation
+        }
+        return vasa.core.NavigationRequest { uri: "", kind }
+    }
+    let cap = nav_len.to_u64()
+    let buf = Vec.filled<u8>(cap, 0u8)
+    let copied = vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_mbox_peek_nav_into(ro, mut buf, cap)
+    if copied < 0 {
+        vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_mbox_resolve_nav(session, 1)
+        fail .IpcDecode { message: "failed copying navigation URI from WKWebView" }
+    }
+    let uri = vasa.runtime.decode_copied_utf8(buf, copied, "non-UTF8 navigation URI received from WKWebView") catch {
+        err => {
+            vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_mbox_resolve_nav(session, 1)
+            fail err
+        }
+    }
+    let kind = if kind_raw == 1 {
+        vasa.core.NavigationKind.NewWindow
+    } else {
+        vasa.core.NavigationKind.Navigation
+    }
+    vasa.core.NavigationRequest { uri, kind }
+}
+
+priv fn wk_pop_ipc_message(
+    session: Option<std.ffi.MutPtr<()>>,
+    ro: Option<std.ffi.Ptr<()>>,
+    pending_len: i32,
+) -> vasa.core.IpcMessage needs { vasa.wkwebview.cabi.WKBridgeSys } fails { vasa.core.Error } {
+    let nav_id = vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_mbox_peek_nav_id(ro)
+    let orig_len = vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_mbox_peek_origin_len(ro)
+    let ocap = if orig_len > 0 { orig_len.to_u64() } else { 0u64 }
+    let obuf = Vec.filled<u8>(ocap, 0u8)
+    let ocopied = if orig_len > 0 {
+        vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_mbox_copy_origin(ro, mut obuf, ocap)
+    } else {
+        0
+    }
+    let cap = pending_len.to_u64()
+    let buf = Vec.filled<u8>(cap, 0u8)
+    let written = vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_mbox_pop_into(session, mut buf, cap)
+    let origin_uri = vasa.runtime.decode_copied_utf8(obuf, ocopied, "non-UTF8 origin received from WKWebView")?
+    let raw_json = vasa.runtime.decode_copied_utf8(buf, written, "non-UTF8 message received from WKWebView")?
+    vasa.core.IpcMessage { raw_json, origin_uri, nav_id }
+}
+
+priv fn wk_open_window_internal(
+    config: vasa.core.WindowConfig,
+    loop_handle: Option<std.ffi.MutPtr<()>>,
+) -> vasa.runtime.WindowHandle needs { vasa.wkwebview.cabi.WKBridgeSys } fails { vasa.core.Error } {
+    config.validate()?
+    vasa.runtime.validate_no_nul(config.title)?
+    if config.user_agent is .Some(ua) {
+        vasa.runtime.validate_no_nul(ua)?
+    }
+    provide { std.mem.Arena } {
+        let title_cs = vasa.runtime.to_cstr(config.title)?
+        let ua_cs: Option<std.ffi.CStr> = match config.user_agent {
+            .Some(ua) => .Some(vasa.runtime.to_cstr(ua)?)
+            .None => .None
+        }
+        let .Some(mbox) = vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_window_open(
+            .Some(title_cs),
+            config.width,
+            config.height,
+            config.min_width ?? -1,
+            config.min_height ?? -1,
+            if config.resizable { 1 } else { 0 },
+            if config.decorations { 1 } else { 0 },
+            if config.fullscreen { 1 } else { 0 },
+            if config.devtools { 1 } else { 0 },
+            if config.visible { 1 } else { 0 },
+            ua_cs,
+        ) else {
+            fail .Platform { message: "vasa_wk_window_open returned NULL" }
+        }
+
+        let token = read_mbox_token(mbox) catch {
+            err => {
+                vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_mbox_free(.Some(mbox))
+                fail err
+            }
+        }
+        let boot_cs = vasa.runtime.to_cstr(
+            vasa.core.init_script_for_origins(token, .Some("vasa://localhost")),
+        ) catch {
+            err => {
+                vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_mbox_free(.Some(mbox))
+                fail err
+            }
+        }
+        if vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_mbox_set_init_script(
+            .Some(mbox),
+            .Some(boot_cs),
+            .Some(c"vasa://localhost"),
+        ) == 0 {
+            vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_mbox_free(.Some(mbox))
+            fail .Platform { message: "vasa_wk_mbox_set_init_script failed" }
+        }
+
+        let mbox_handle = vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_handle_register(.Some(mbox))
+        if mbox_handle == 0u64 {
+            vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_mbox_free(.Some(mbox))
+            fail .Platform { message: "vasa_wk_handle_register returned 0" }
+        }
+
+        let win_id = if loop_handle is .Some(_) {
+            vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_mbox_set_intercept_close(.Some(mbox), 1)
+            let attached = vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_loop_attach(loop_handle, .Some(mbox))
+            if attached == 0u64 {
+                vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_handle_close(mbox_handle)
+                fail .Platform { message: "vasa_wk_loop_attach returned 0" }
+            }
+            vasa.core.WindowId { raw: attached }
+        } else {
+            vasa.core.WindowId { raw: 0u64 }
+        }
+        vasa.runtime.WindowHandle.native(win_id, mbox_handle)
+    }
+}
+
+pub layer WKWebView: vasa.runtime.WebViewHost needs { vasa.wkwebview.cabi.WKBridgeSys } {
+    fn open(config: vasa.core.WindowConfig) -> vasa.runtime.WindowHandle fails { vasa.core.Error } {
+        wk_open_window_internal(config, .None)?
+    }
+
+    fn load(handle: vasa.runtime.WindowHandle, content: vasa.core.ContentSource) fails { vasa.core.Error } {
+        let mbox = wk_require_live_mbox(handle)?
+        provide { std.mem.Arena } {
+            match content {
+                .Html(html) => {
+                    let cs = vasa.runtime.to_cstr(html)?
+                    vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_mbox_load_html(.Some(mbox), .Some(cs))
+                }
+                .Uri(uri) => {
+                    let cs = vasa.runtime.to_cstr(uri)?
+                    vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_mbox_load_uri(.Some(mbox), .Some(cs))
+                }
+            }
+        }
+    }
+
+    fn current_uri(handle: vasa.runtime.WindowHandle) -> str fails { vasa.core.Error } {
+        let mbox = wk_require_live_mbox(handle)?
+        wk_current_uri(.Some(mbox))?
+    }
+
+    fn set_allowed_origins(handle: vasa.runtime.WindowHandle, policy: view vasa.core.CapabilityPolicy) fails { vasa.core.Error } {
+        let mbox = wk_require_live_mbox(handle)?
+        let token = read_mbox_token(mbox)?
+        let origins_nl = vasa.runtime.policy_allowed_origins_nl(policy)
+        provide { std.mem.Arena } {
+            let boot_cs = vasa.runtime.to_cstr(vasa.core.init_script_for_origins(token, origins_nl))?
+            let ok = match origins_nl {
+                .Some(pats) => {
+                    let pats_cs = vasa.runtime.to_cstr(pats)?
+                    vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_mbox_set_init_script(.Some(mbox), .Some(boot_cs), .Some(pats_cs))
+                }
+                .None => vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_mbox_set_init_script(.Some(mbox), .Some(boot_cs), .None)
+            }
+            if ok == 0 {
+                fail .Platform { message: "vasa_wk_mbox_set_init_script failed" }
+            }
+        }
+    }
+
+    fn set_nav_intercept(handle: vasa.runtime.WindowHandle, enabled: bool) fails { vasa.core.Error } {
+        let mbox = wk_require_live_mbox(handle)?
+        vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_mbox_set_nav_intercept(.Some(mbox), if enabled { 1 } else { 0 })
+    }
+
+    fn resolve_navigation(handle: vasa.runtime.WindowHandle, decision: vasa.core.NavigationDecision) fails { vasa.core.Error } {
+        let mbox = wk_require_live_mbox(handle)?
+        vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_mbox_resolve_nav(.Some(mbox), vasa.runtime.nav_decision_code(decision))
+    }
+
+    fn eval_js(handle: vasa.runtime.WindowHandle, script: str) fails { vasa.core.Error } {
+        let mbox = wk_require_live_mbox(handle)?
+        provide { std.mem.Arena } {
+            let cs = vasa.runtime.to_cstr(script)?
+            vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_mbox_eval_js(.Some(mbox), .Some(cs), script.len())
+        }
+    }
+
+    fn eval_js_for_nav(
+        handle: vasa.runtime.WindowHandle,
+        expected_nav_id: u64,
+        expected_origin: str,
+        script: str,
+    ) fails { vasa.core.Error } {
+        let mbox = wk_require_live_mbox(handle)?
+        let active = wk_current_uri(.Some(mbox))?
+        if !expected_origin.is_empty() && vasa.core.extract_origin(active) != expected_origin {
+            return
+        }
+        provide { std.mem.Arena } {
+            let cs = vasa.runtime.to_cstr(script)?
+            vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_mbox_eval_js_for_nav(.Some(mbox), expected_nav_id, .Some(cs), script.len())
+        }
+    }
+
+    fn next_event(handle: vasa.runtime.WindowHandle) -> vasa.runtime.HostEvent fails { vasa.core.Error } {
+        let raw_hid = vasa.runtime.WindowHandle.native_handle(handle)
+        loop {
+            if vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_handle_closed(raw_hid) != 0 {
+                return .Closed
+            }
+            let session = vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_handle_mbox(raw_hid)
+            if session is .None {
+                return .Closed
+            }
+            if vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_mbox_pump_async(session) != 0 {
+                return .Closed
+            }
+            let ro = session.map { move p => std.ffi.Ptr.as_const(p) }
+            if vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_mbox_closed(ro) != 0 {
+                return .Closed
+            }
+            let uri_len = vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_mbox_peek_uri_len(ro)
+            if uri_len >= 0 {
+                return .UriRequest(wk_peek_uri_request(session, ro, uri_len)?)
+            }
+            let nav_len = vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_mbox_peek_nav_len(ro)
+            if nav_len >= 0 {
+                return .NavigationRequest(wk_peek_nav_request(session, ro, nav_len)?)
+            }
+            let pending_len = vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_mbox_peek_len(ro)
+            if pending_len >= 0 {
+                return .Ipc(wk_pop_ipc_message(session, ro, pending_len)?)
+            }
+            if vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_handle_closed(raw_hid) != 0 {
+                return .Closed
+            }
+            vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_pump_events(1)
+        }
+    }
+
+    fn reply_uri(handle: vasa.runtime.WindowHandle, move response: vasa.core.AssetResponse) fails { vasa.core.Error } {
+        let mbox = wk_require_live_mbox(handle)?
+        provide { std.mem.Arena } {
+            let mime_cs = vasa.runtime.to_cstr(response.mime)?
+            let body_len = response.body.len()
+            vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_mbox_reply_uri(
+                .Some(mbox),
+                response.status,
+                .Some(mime_cs),
+                response.body,
+                body_len,
+            )
+        }
+    }
+
+    fn set_title(handle: vasa.runtime.WindowHandle, title: str) fails { vasa.core.Error } {
+        let mbox = wk_require_live_mbox(handle)?
+        provide { std.mem.Arena } {
+            let cs = vasa.runtime.to_cstr(title)?
+            vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_mbox_set_title(.Some(mbox), .Some(cs))
+        }
+    }
+
+    fn set_size(handle: vasa.runtime.WindowHandle, width: i32, height: i32) fails { vasa.core.Error } {
+        if width <= 0 || height <= 0 {
+            fail .Config { message: "window dimensions must be positive" }
+        }
+        let mbox = wk_require_live_mbox(handle)?
+        vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_mbox_set_size(.Some(mbox), width, height)
+    }
+
+    fn set_min_size(handle: vasa.runtime.WindowHandle, min_width: Option<i32>, min_height: Option<i32>) fails { vasa.core.Error } {
+        if min_width is .Some(mw) {
+            if mw <= 0 {
+                fail .Config { message: "minimum window width must be positive" }
+            }
+        }
+        if min_height is .Some(mh) {
+            if mh <= 0 {
+                fail .Config { message: "minimum window height must be positive" }
+            }
+        }
+        let mbox = wk_require_live_mbox(handle)?
+        vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_mbox_set_min_size(.Some(mbox), min_width ?? -1, min_height ?? -1)
+    }
+
+    fn set_resizable(handle: vasa.runtime.WindowHandle, resizable: bool) fails { vasa.core.Error } {
+        let mbox = wk_require_live_mbox(handle)?
+        vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_mbox_set_resizable(.Some(mbox), if resizable { 1 } else { 0 })
+    }
+
+    fn set_decorations(handle: vasa.runtime.WindowHandle, decorations: bool) fails { vasa.core.Error } {
+        let mbox = wk_require_live_mbox(handle)?
+        vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_mbox_set_decorations(.Some(mbox), if decorations { 1 } else { 0 })
+    }
+
+    fn set_fullscreen(handle: vasa.runtime.WindowHandle, fullscreen: bool) fails { vasa.core.Error } {
+        let mbox = wk_require_live_mbox(handle)?
+        vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_mbox_set_fullscreen(.Some(mbox), if fullscreen { 1 } else { 0 })
+    }
+
+    fn set_visible(handle: vasa.runtime.WindowHandle, visible: bool) fails { vasa.core.Error } {
+        let mbox = wk_require_live_mbox(handle)?
+        vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_mbox_set_visible(.Some(mbox), if visible { 1 } else { 0 })
+    }
+
+    fn focus(handle: vasa.runtime.WindowHandle) fails { vasa.core.Error } {
+        let mbox = wk_require_live_mbox(handle)?
+        vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_mbox_focus(.Some(mbox))
+    }
+
+    fn current_size(handle: vasa.runtime.WindowHandle) -> (i32, i32) fails { vasa.core.Error } {
+        let mbox = wk_require_live_mbox(handle)?
+        let ro = std.ffi.Ptr.as_const(mbox)
+        let out_w = Vec.filled<i32>(1u64, 0)
+        let out_h = Vec.filled<i32>(1u64, 0)
+        let ok = vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_mbox_get_size(.Some(ro), mut out_w, mut out_h)
+        if ok == 0 {
+            fail .Platform { message: "failed reading WKWebView window size" }
+        }
+        (out_w[0], out_h[0])
+    }
+
+    fn close(handle: vasa.runtime.WindowHandle) {
+        vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_handle_close(vasa.runtime.WindowHandle.native_handle(handle))
+    }
+
+    fn loop_new() -> Option<std.ffi.MutPtr<()>> fails { vasa.core.Error } {
+        let .Some(lp) = vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_loop_new() else {
+            fail .Platform { message: "vasa_wk_loop_new returned NULL" }
+        }
+        .Some(lp)
+    }
+
+    fn loop_open_window(loop_handle: Option<std.ffi.MutPtr<()>>, config: vasa.core.WindowConfig) -> vasa.runtime.WindowHandle fails { vasa.core.Error } {
+        if loop_handle is .None {
+            fail .Platform { message: "invalid multi-window loop handle" }
+        }
+        wk_open_window_internal(config, loop_handle)?
+    }
+
+    fn loop_next_event(loop_handle: Option<std.ffi.MutPtr<()>>) -> Option<vasa.runtime.HostLoopEvent> fails { vasa.core.Error } {
+        if loop_handle is .None {
+            return .None
+        }
+        let ro_loop = loop_handle.map { move p => std.ffi.Ptr.as_const(p) }
+        let wid_arr = Vec.filled<u64>(1u64, 0u64)
+        let kind_arr = Vec.filled<i32>(1u64, 0)
+        let arg0_arr = Vec.filled<i32>(1u64, 0)
+        let arg1_arr = Vec.filled<i32>(1u64, 0)
+        loop {
+            let _ = vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_loop_pump_async(loop_handle)
+            let got = vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_loop_poll_evt(
+                loop_handle,
+                mut wid_arr,
+                mut kind_arr,
+                mut arg0_arr,
+                mut arg1_arr,
+            )
+            if got != 0 {
+                let win_id = vasa.core.WindowId { raw: wid_arr[0] }
+                let k = kind_arr[0]
+                if k == 7 {
+                    return .Some(vasa.runtime.HostLoopEvent { window_id: win_id, kind: .Window(.Destroyed) })
+                }
+                if k == 6 {
+                    return .Some(vasa.runtime.HostLoopEvent { window_id: win_id, kind: .Window(.CloseRequested) })
+                }
+                if k == 4 {
+                    return .Some(vasa.runtime.HostLoopEvent {
+                        window_id: win_id,
+                        kind: .Window(.Resized { width: arg0_arr[0], height: arg1_arr[0] }),
+                    })
+                }
+                if k == 5 {
+                    return .Some(vasa.runtime.HostLoopEvent {
+                        window_id: win_id,
+                        kind: .Window(.Focused(arg0_arr[0] != 0)),
+                    })
+                }
+                let mbox = vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_loop_window_mbox(loop_handle, win_id.raw)
+                let ro_mbox = mbox.map { move p => std.ffi.Ptr.as_const(p) }
+                if k == 1 {
+                    let uri_len = vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_mbox_peek_uri_len(ro_mbox)
+                    if uri_len >= 0 {
+                        return .Some(vasa.runtime.HostLoopEvent {
+                            window_id: win_id,
+                            kind: .UriRequest(wk_peek_uri_request(mbox, ro_mbox, uri_len)?),
+                        })
+                    }
+                    continue
+                }
+                if k == 2 {
+                    let nav_len = vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_mbox_peek_nav_len(ro_mbox)
+                    if nav_len >= 0 {
+                        return .Some(vasa.runtime.HostLoopEvent {
+                            window_id: win_id,
+                            kind: .NavigationRequest(wk_peek_nav_request(mbox, ro_mbox, nav_len)?),
+                        })
+                    }
+                    continue
+                }
+                if k == 3 {
+                    let pending_len = vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_mbox_peek_len(ro_mbox)
+                    if pending_len >= 0 {
+                        return .Some(vasa.runtime.HostLoopEvent {
+                            window_id: win_id,
+                            kind: .Ipc(wk_pop_ipc_message(mbox, ro_mbox, pending_len)?),
+                        })
+                    }
+                    continue
+                }
+                continue
+            }
+            if vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_loop_window_count(ro_loop) == 0u64 {
+                return .None
+            }
+            vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_pump_events(1)
+        }
+    }
+
+    fn loop_close_window(loop_handle: Option<std.ffi.MutPtr<()>>, window_id: vasa.core.WindowId) {
+        let _ = vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_loop_close_window(loop_handle, window_id.raw)
+    }
+
+    fn loop_discard_window(loop_handle: Option<std.ffi.MutPtr<()>>, window_id: vasa.core.WindowId) {
+        let _ = vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_loop_discard_window(loop_handle, window_id.raw)
+    }
+
+    fn loop_window_count(loop_handle: Option<std.ffi.MutPtr<()>>) -> u64 {
+        let ro_loop = loop_handle.map { move p => std.ffi.Ptr.as_const(p) }
+        vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_loop_window_count(ro_loop)
+    }
+
+    fn loop_free(loop_handle: Option<std.ffi.MutPtr<()>>) {
+        vasa_wk_loop_free_wrap(loop_handle)
+    }
+}
+
+priv fn vasa_wk_loop_free_wrap(loop_handle: Option<std.ffi.MutPtr<()>>) needs { vasa.wkwebview.cabi.WKBridgeSys } {
+    vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_loop_free(loop_handle)
+}

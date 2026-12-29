@@ -1,0 +1,34 @@
+namespace vasa.wkwebview
+
+test "WKBridgeSys mailbox guards compile cross-platform and verify C ABI on macOS" {
+    if std.os.target() is .MacOs {
+        provide { vasa.wkwebview.cabi.WKBridgeSys, WKWebView } {
+            let null_eval = try {
+                vasa.runtime.WebViewHost.eval_js(vasa.runtime.WindowHandle.invalid(), "1+1")?
+                false
+            } catch {
+                vasa.core.Error.Platform { .. } => true
+                vasa.core.Error.Config { .. } | vasa.core.Error.PermissionDenied { .. } | vasa.core.Error.IpcDecode { .. } | vasa.core.Error.InvalidPath { .. } => false
+            }
+            assert null_eval
+
+            let nul_title = try {
+                let _ = vasa.runtime.WebViewHost.open(vasa.core.WindowConfig { title: "Bad\0Title", width: 800, height: 600 })?
+                false
+            } catch {
+                vasa.core.Error.Platform { .. } => true
+                vasa.core.Error.Config { .. } | vasa.core.Error.PermissionDenied { .. } | vasa.core.Error.IpcDecode { .. } | vasa.core.Error.InvalidPath { .. } => false
+            }
+            assert nul_title
+
+            let lp = vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_loop_new()
+            assert lp is .Some(_)
+            let ro_lp = lp.map { move p => std.ffi.Ptr.as_const(p) }
+            assert vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_loop_window_count(ro_lp) == 0u64
+            vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_loop_free(lp)
+            assert vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_mbox_closed(.None) == 1
+        }
+    } else {
+        assert !(std.os.target() is .MacOs)
+    }
+}

@@ -1,0 +1,19 @@
+/// `vasa.wkwebview`: macOS Cocoa + WebKit (`WKWebView`) platform backend for `vasa`.
+Package {
+    name: "vasa.wkwebview"
+    version: "0.1.0"
+    src: "."
+    caps: []
+    deps: [
+        Dep { name: "vasa.core" }
+        Dep { name: "vasa.runtime" }
+    ]
+    ffi: Ffi {
+        symbols: ["vasa_wk_*"]
+        macos: Link {
+            c_sources: ["bridge_macos.m"]
+            c_flags: ["-fobjc-arc", "-Wall", "-Wextra"]
+            frameworks: ["Cocoa", "WebKit", "CoreGraphics"]
+        }
+    }
+}

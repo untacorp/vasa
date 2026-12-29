@@ -18,14 +18,19 @@ test "CLI scaffolds a new vasa project with valid package.blood and HTML" {
         assert api_js.contains("export async function greet(args)")
         assert api_dts.contains("export interface GreetArgs")
         assert main_src.contains("@derive(vasa.core.Api)")
-        assert main_src.contains("vasa.webkit.run_api(")
+        assert main_src.contains("vasa.runtime.run_api(")
+        assert main_src.contains("vasa.wkwebview.WKWebView")
+        assert main_src.contains("vasa.webview2.WebView2")
         assert assets_src.contains("namespace my_desktop_app") && assets_src.contains("bundled_assets()")
 
         let rc_num = run_new(NewArgs { dir: "1.0-my-app", app_name: .None, vasa_path: .Some("/tmp/vasa") })
         assert rc_num == 0u8
         let num_pkg = std.sys.Fs.read_text("1.0-my-app/package.blood")?
         assert num_pkg.contains("name: \"app_1_0_my_app\"")
+        assert num_pkg.contains("source: .Path { path: \"/tmp/vasa/pkg/runtime\" }")
         assert num_pkg.contains("source: .Path { path: \"/tmp/vasa/pkg/webkit\" }")
+        assert num_pkg.contains("source: .Path { path: \"/tmp/vasa/pkg/wkwebview\" }")
+        assert num_pkg.contains("source: .Path { path: \"/tmp/vasa/pkg/webview2\" }")
     }
 }
 
