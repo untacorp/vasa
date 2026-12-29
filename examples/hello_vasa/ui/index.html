@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Hello Vasa</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <main class="card">
+    <h1>vasa + WebKitGTK</h1>
+    <p>Multi-file <code>vasa://localhost/</code> bundle + <code>@derive(vasa.core.Command)</code> + generated JS bindings.</p>
+    <div class="row">
+      <input id="name-input" type="text" value="Desktop UI" aria-label="Your name">
+      <button id="greet-btn">Greet Blood</button>
+      <button id="ping-btn" class="secondary">Ping</button>
+    </div>
+    <pre id="out">Waiting for command...</pre>
+  </main>
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

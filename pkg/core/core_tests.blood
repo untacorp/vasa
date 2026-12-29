@@ -34,28 +34,92 @@ test "capability policy and JSON IPC dispatch enforce ACL and escape payloads" {
     assert !policy.allows("fs:write_file")
     assert !policy.allows("shell:exec")
 
-    let denied_js = dispatch_ipc_json(
+    let denied_js = dispatch_ipc_with_origin(
         "{\"id\":7,\"cmd\":\"shell:exec\",\"payload\":\"whoami\"}",
+        "vasa://localhost/",
         policy,
     ) { _cmd, _payload => .Ok("ran") }
     assert denied_js.contains("\"id\":7")
     assert denied_js.contains("\"ok\":false")
     assert denied_js.contains("capability denied")
 
-    let ok_js = dispatch_ipc_json(
+    let ok_js = dispatch_ipc_with_origin(
         "{\"id\":8,\"cmd\":\"greet\",\"payload\":\"Vasa\"}",
+        "vasa://localhost/",
         policy,
     ) { _cmd, p => .Ok("Hello \"${p}\" \\ line") }
-    assert ok_js.starts_with("window.__vasa && window.__vasa._resolve(")
-    assert ok_js.contains("\"id\":8")
-    assert ok_js.contains("\"ok\":true")
-    assert ok_js.contains("\\\"Vasa\\\"")
+    assert ok_js.contains("\"id\":8") && ok_js.contains("\"ok\":true")
 
-    let boot = init_script()
+    let no_origin_denied = dispatch_ipc_json(
+        "{\"id\":15,\"cmd\":\"greet\",\"payload\":\"Vasa\"}",
+        policy,
+    ) { _cmd, p => .Ok("Hello ${p}") }
+    assert no_origin_denied.contains("\"ok\":false") && no_origin_denied.contains("origin denied")
+
+    let boot = init_script_with_token("secret123")
     assert boot.contains("window.webkit.messageHandlers.__vasa.postMessage")
+    assert boot.contains("secret123")
+    assert boot.contains("try {")
+
+    let custom_policy = CapabilityPolicy {
+        allow_all: true,
+        allow_all_origins: true,
+    }
+    let any_origin_js = dispatch_ipc_json(
+        "{\"id\":16,\"cmd\":\"anything\",\"payload\":\"ok\"}",
+        custom_policy,
+    ) { _c, p => .Ok(p.clone()) }
+    assert any_origin_js.contains("\"id\":16") && any_origin_js.contains("\"ok\":true")
+
+    let bin_asset = StaticAsset.from_bytes("logo.PNG", move [0x89u8, 0x50u8])?
+    assert bin_asset.path == "logo.PNG"
+    assert bin_asset.mime == "image/png"
+
+    let xss_js = render_resolve_script(InvokeResponse {
+        id: 17,
+        ok: true,
+        data: "</script><script>alert(1)</script>\n\u{0007}",
+        error: .None,
+    })
+    assert !xss_js.contains("\n") && xss_js.contains("\\u0007") && xss_js.contains("alert(1)")
 }
 
-test "asset path sanitizer rejects traversal and resolves MIME types" {
+test "capability policy validates origins strictly and prevents subdomain spoofing" {
+    assert extract_origin("VASA://LocalHost/app/index.html?x=1#top") == "vasa://localhost"
+    assert extract_origin("https://example.com:8443/path") == "https://example.com:8443"
+    assert extract_origin("https://[fe80::1]:8080/x") == "https://[fe80::1]:8080"
+    assert extract_origin("https://vasa://localhost@evil.example/x") == ""
+    assert extract_origin("https://localhost\\evil.com/") == ""
+    assert extract_origin("https://localhost:99999/") == ""
+    assert extract_origin("0http://localhost/") == ""
+    assert extract_origin("about:blank") == ""
+
+    let policy = CapabilityPolicy { allow_all: false, allowed_cmds: ["greet"] }
+    assert policy.allows_origin("vasa://localhost/index.html")
+    assert !policy.allows_origin("vasa://localhost.evil.com/index.html")
+    assert !policy.allows_origin("https://evil.example/")
+    assert !policy.allows_origin("about:blank")
+
+    let blocked_js = dispatch_ipc_with_origin(
+        "{\"id\":9,\"cmd\":\"greet\",\"payload\":\"Vasa\"}",
+        "https://evil.example/login",
+        policy,
+    ) { _cmd, _p => .Ok("should not run") }
+    assert blocked_js.contains("\"id\":9")
+    assert blocked_js.contains("\"ok\":false")
+    assert blocked_js.contains("origin denied")
+
+    let allowed_js = dispatch_ipc_with_origin(
+        "{\"id\":10,\"cmd\":\"greet\",\"payload\":\"Vasa\"}",
+        "vasa://localhost/app/index.html",
+        policy,
+    ) { _cmd, p => .Ok("Hi ${p}") }
+    assert allowed_js.contains("\"id\":10")
+    assert allowed_js.contains("\"ok\":true")
+    assert allowed_js.contains("Hi Vasa")
+}
+
+test "asset path sanitizer rejects traversal and resolves vasa:// static assets" {
     let idx = sanitize_asset_path("/") catch {
         err => {
             assert Error.describe(err) == ""
@@ -64,7 +128,7 @@ test "asset path sanitizer rejects traversal and resolves MIME types" {
     }
     assert idx == "index.html"
 
-    let app_js = sanitize_asset_path("/assets/app.js?v=2") catch {
+    let app_js = sanitize_asset_path("/assets/app.js?v=2#main") catch {
         err => {
             assert Error.describe(err) == ""
             ""
@@ -72,8 +136,9 @@ test "asset path sanitizer rejects traversal and resolves MIME types" {
     }
     assert app_js == "assets/app.js"
     assert mime_for_path(app_js) == "text/javascript; charset=utf-8"
+    assert mime_for_path("/FONT/ICON.SVG") == "image/svg+xml"
 
-    for bad in ["../etc/passwd", "/a/../b.html", "a\\b.js", "/%2e%2e/secret.txt", "/a//b.css"] {
+    for bad in ["../etc/passwd", "/a/../b.html", "a\\b.js", "/%00foo", "/%2e%2e/secret.txt", "/%2fsecret", "/%252e%252e/x", "/a.html ?x=1", "/a//b.css"] {
         let rejected = try {
             let _ = sanitize_asset_path(bad)?
             false
@@ -83,4 +148,162 @@ test "asset path sanitizer rejects traversal and resolves MIME types" {
         }
         assert rejected
     }
+
+    let rejected_bundle_q = try {
+        let _ = sanitize_bundle_path("evil#frag.html")?
+        false
+    } catch {
+        Error.InvalidPath { .. } => true
+        Error.Config { .. } | Error.PermissionDenied { .. } | Error.IpcDecode { .. } | Error.Platform { .. } => false
+    }
+    assert rejected_bundle_q
+
+    let html_asset = StaticAsset.from_text("/index.html", "<h1>Vasa</h1>")?
+    let js_asset = StaticAsset.from_text("app.js", "console.log(1)")?
+    let assets = [html_asset, js_asset]
+
+    let bare_root = resolve_static_asset("vasa://localhost", assets)
+    assert bare_root.status == 200u16
+
+    let root_resp = resolve_static_asset("vasa://localhost/", assets)
+    assert root_resp.status == 200u16
+    assert root_resp.mime == "text/html; charset=utf-8"
+
+    let js_resp = resolve_static_asset("vasa://localhost/app.js?cache=1", assets)
+    assert js_resp.status == 200u16
+    assert js_resp.mime == "text/javascript; charset=utf-8"
+
+    let missing_resp = resolve_static_asset("vasa://localhost/missing.css", assets)
+    assert missing_resp.status == 404u16
+
+    let spoofed_host = resolve_static_asset("vasa://localhost.evil.com/index.html", assets)
+    assert spoofed_host.status == 400u16
+
+    let traversal_resp = resolve_static_asset("vasa://localhost/%2e%2e/etc/passwd", assets)
+    assert traversal_resp.status == 400u16
+}
+
+@derive(Copy, std.Json, Eq, Show)
+pub struct AddArgs {
+    pub a: i64
+    pub b: i64
+}
+
+@derive(Copy, std.Json, Eq, Show)
+pub struct AddReply {
+    pub sum: i64
+}
+
+@derive(Command)
+pub fn ping_cmd() -> str {
+    "pong"
+}
+
+@derive(Command)
+pub fn echo_str_cmd(msg: str) -> str {
+    "echo:${msg}"
+}
+
+@derive(Command)
+pub fn unit_cmd(msg: str) {
+    let _ = msg
+}
+
+@derive(Command)
+pub fn add_cmd(args: AddArgs) -> AddReply {
+    AddReply { sum: args.a + args.b }
+}
+
+@derive(Command)
+pub fn move_unit_cmd(move msg: str) {
+    let _ = msg
+}
+
+@derive(Command)
+pub fn json_err_cmd(args: AddArgs) -> AddReply fails { std.json.Bad } {
+    if args.a < 0 {
+        let _ = std.json.decode<AddReply>("{bad")?
+    }
+    AddReply { sum: args.a + args.b }
+}
+
+@derive(Command)
+pub fn checked_div_cmd(args: AddArgs) -> AddReply fails { Error } {
+    if args.b == 0 {
+        fail .Config { message: "division by zero" }
+    }
+    AddReply { sum: args.a / args.b }
+}
+
+test "@derive(Command) and CommandRouter handle zero-arg, str, unit, JSON, and failing commands" {
+    let router = CommandRouter.new()
+    router.register("ping", Command_for_ping_cmd)
+    router.register("echo", Command_for_echo_str_cmd)
+    router.register("notify", Command_for_unit_cmd)
+    router.register("notify", Command_for_move_unit_cmd)
+    router.register("add", Command_for_add_cmd)
+    router.register("json_err", Command_for_json_err_cmd)
+    router.register("div", Command_for_checked_div_cmd)
+
+    let origin_policy = router.policy_with_origins(move ["https://app.local"])
+    assert origin_policy.allows_origin("https://app.local/view")
+    assert !origin_policy.allows_origin("vasa://localhost/")
+    assert router.dispatch("missing", "") is .Err(_)
+
+    let policy = router.policy()
+    assert policy.allows("ping")
+    assert policy.allows("echo")
+    assert policy.allows("notify")
+    assert policy.allows("add")
+    assert policy.allows("div")
+    assert !policy.allows("shell")
+
+    let ping_js = dispatch_ipc_with_origin(
+        "{\"id\":1,\"cmd\":\"ping\",\"payload\":\"\"}",
+        "vasa://localhost/",
+        policy,
+    ) { cmd, payload => router.dispatch(cmd, payload) }
+    assert ping_js.contains("\"ok\":true") && ping_js.contains("\"data\":\"pong\"")
+
+    let echo_js = dispatch_ipc_with_origin(
+        "{\"id\":11,\"cmd\":\"echo\",\"payload\":\"abc\"}",
+        "vasa://localhost/",
+        policy,
+    ) { cmd, payload => router.dispatch(cmd, payload) }
+    assert echo_js.contains("\"ok\":true") && echo_js.contains("\"data\":\"echo:abc\"")
+
+    let notify_js = dispatch_ipc_with_origin(
+        "{\"id\":12,\"cmd\":\"notify\",\"payload\":\"hi\"}",
+        "vasa://localhost/",
+        policy,
+    ) { cmd, payload => router.dispatch(cmd, payload) }
+    assert notify_js.contains("\"ok\":true") && notify_js.contains("\"data\":\"\"")
+
+    let add_js = dispatch_ipc_with_origin(
+        "{\"id\":2,\"cmd\":\"add\",\"payload\":\"{\\\"a\\\":19,\\\"b\\\":23}\"}",
+        "vasa://localhost/index.html",
+        policy,
+    ) { cmd, payload => router.dispatch(cmd, payload) }
+    assert add_js.contains("\"ok\":true") && add_js.contains("\\\"sum\\\":42")
+
+    let bad_json_js = dispatch_ipc_with_origin(
+        "{\"id\":3,\"cmd\":\"add\",\"payload\":\"{bad\"}",
+        "vasa://localhost/",
+        policy,
+    ) { cmd, payload => router.dispatch(cmd, payload) }
+    assert bad_json_js.contains("\"ok\":false")
+
+    let div_zero_js = dispatch_ipc_with_origin(
+        "{\"id\":4,\"cmd\":\"div\",\"payload\":\"{\\\"a\\\":10,\\\"b\\\":0}\"}",
+        "vasa://localhost/",
+        policy,
+    ) { cmd, payload => router.dispatch(cmd, payload) }
+    assert div_zero_js.contains("\"ok\":false") && div_zero_js.contains("division by zero")
+
+    let inner_json_err_js = dispatch_ipc_with_origin(
+        "{\"id\":5,\"cmd\":\"json_err\",\"payload\":\"{\\\"a\\\":-1,\\\"b\\\":2}\"}",
+        "vasa://localhost/",
+        policy,
+    ) { cmd, payload => router.dispatch(cmd, payload) }
+    assert inner_json_err_js.contains("\"ok\":false") && inner_json_err_js.contains("expected")
 }

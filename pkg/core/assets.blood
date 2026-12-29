@@ -1,58 +1,203 @@
-/// Safe virtual asset path normalization and MIME mapping.
+/// Safe virtual asset path normalization, `vasa://` routing, and MIME mapping.
 namespace vasa.core
 
-/// Normalizes a WebView request path and fails closed on path traversal or unsafe characters.
-pub fn sanitize_asset_path(raw: str) -> str fails { Error } {
-    for i in 0..raw.len() {
-        let b = raw.byte(i)
-        if b == 0u8 || b == 92u8 {
-            fail .InvalidPath { path: raw.clone() }
+/// Embedded or generated virtual frontend asset payload.
+pub struct StaticAsset {
+    pub path: str
+    pub mime: str
+    pub data: Vec<u8>
+}
+
+/// HTTP-like response returned to custom URI protocol (`vasa://`) requests.
+pub struct AssetResponse {
+    pub status: u16
+    pub mime: str
+    pub body: Vec<u8>
+}
+
+/// Converts ASCII uppercase bytes in `s` to lowercase without failing on UTF-8 text.
+priv fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let upper_a: u8 = 'A'
+    let upper_z: u8 = 'Z'
+    let lower_a: u8 = 'a'
+    let diff = lower_a - upper_a
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= upper_a && b <= upper_z {
+            out.push_byte(b + diff)
+        } else {
+            out.push_byte(b)
         }
     }
-    let clean = raw.trim()
-    while clean.starts_with("/") {
-        clean = "${clean[1..clean.len()]}"
+    out.to_str() catch {
+        std.Malformed => s.clone()
     }
-    if clean.is_empty() {
+}
+
+/// Builds a validated UTF-8 text asset using its filename extension for MIME type.
+pub fn StaticAsset.from_text(path: str, content: str) -> StaticAsset fails { Error } {
+    let clean = sanitize_bundle_path(path)?
+    let mime = mime_for_path(clean)
+    StaticAsset {
+        path: clean,
+        mime,
+        data: std.bytes.of_str(content),
+    }
+}
+
+/// Builds a validated binary asset using its filename extension for MIME type.
+pub fn StaticAsset.from_bytes(path: str, move data: Vec<u8>) -> StaticAsset fails { Error } {
+    let clean = sanitize_bundle_path(path)?
+    let mime = mime_for_path(clean)
+    StaticAsset {
+        path: clean,
+        mime,
+        data,
+    }
+}
+
+/// Constructs an HTTP 200 response carrying raw body bytes and `mime` content type.
+pub fn AssetResponse.ok(move mime: str, move body: Vec<u8>) -> AssetResponse {
+    AssetResponse { status: 200u16, mime, body }
+}
+
+/// Constructs a UTF-8 plain text response with an explicit HTTP status code.
+pub fn AssetResponse.text(status: u16, body: str) -> AssetResponse {
+    AssetResponse { status, mime: "text/plain; charset=utf-8", body: std.bytes.of_str(body) }
+}
+
+/// Constructs a standard 404 Not Found asset response.
+pub fn AssetResponse.not_found(path: str) -> AssetResponse {
+    AssetResponse.text(404u16, "not found: ${path}")
+}
+
+/// Constructs a standard 400 Bad Request asset response.
+pub fn AssetResponse.bad_request(msg: str) -> AssetResponse {
+    AssetResponse.text(400u16, msg)
+}
+
+priv fn validate_clean_segments(raw: str, clean: str) -> str fails { Error } {
+    let path = clean.clone()
+    while path.starts_with("/") {
+        path = "${path[1..path.len()]}"
+    }
+    if path.is_empty() {
         return "index.html"
     }
-    let q_idx = clean.find("?") catch {
-        std.NotFound => clean.len()
-    }
-    clean = "${clean[0..q_idx]}"
-    if clean.is_empty() {
-        return "index.html"
-    }
-    for seg in clean.split("/") {
+    for seg in path.split("/") {
+        let lower_seg = ascii_lower(seg)
         if seg.is_empty() || seg == "." || seg == ".." {
             fail .InvalidPath { path: raw.clone() }
         }
-        if seg.contains("%2e") || seg.contains("%2E") {
+        if lower_seg.contains("%00")
+            || lower_seg.contains("%2e")
+            || lower_seg.contains("%2f")
+            || lower_seg.contains("%5c")
+            || lower_seg.contains("%252e")
+            || lower_seg.contains("%252f")
+            || lower_seg.contains("%255c")
+        {
             fail .InvalidPath { path: raw.clone() }
         }
     }
-    clean
+    path
+}
+
+priv fn has_unsafe_path_bytes(raw: str) -> bool {
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b < 0x20u8 || b == 0x7fu8 || b == '\\' {
+            return true
+        }
+    }
+    false
+}
+
+/// Validates a relative disk/bundle path without truncating `?` or `#` characters.
+pub fn sanitize_bundle_path(raw: str) -> str fails { Error } {
+    if has_unsafe_path_bytes(raw) || raw.contains("?") || raw.contains("#") {
+        fail .InvalidPath { path: raw.clone() }
+    }
+    let clean = "${raw.trim()}"
+    validate_clean_segments(raw, clean)?
+}
+
+/// Normalizes a WebView request path and fails closed on path traversal or unsafe characters.
+pub fn sanitize_asset_path(raw: str) -> str fails { Error } {
+    if has_unsafe_path_bytes(raw) {
+        fail .InvalidPath { path: raw.clone() }
+    }
+    let trimmed = raw.trim()
+    let q_idx = trimmed.find("?") catch {
+        std.NotFound => trimmed.len()
+    }
+    let h_idx = trimmed.find("#") catch {
+        std.NotFound => trimmed.len()
+    }
+    let cut = std.num.min(q_idx, h_idx)
+    let before_query: view str = trimmed[0..cut]
+    // Reject paths with trailing whitespace before `?`/`#` (e.g. `"a.html ?x=1"`).
+    if before_query.len() > 0 && before_query.byte(before_query.len() - 1) <= ' ' {
+        fail .InvalidPath { path: raw.clone() }
+    }
+    validate_clean_segments(raw, "${before_query}")?
+}
+
+/// Extracts and sanitizes the relative asset path from a `vasa://localhost/...` URI.
+pub fn extract_vasa_asset_path(raw_uri: str) -> str fails { Error } {
+    let trimmed = raw_uri.trim()
+    let lower = ascii_lower(trimmed)
+    if !lower.starts_with("vasa://") {
+        fail .InvalidPath { path: raw_uri.clone() }
+    }
+    let rest: view str = trimmed[7..trimmed.len()]
+    let lower_rest = ascii_lower("${rest}")
+    let slash_idx = lower_rest.find("/") catch { std.NotFound => lower_rest.len() }
+    let q_idx = lower_rest.find("?") catch { std.NotFound => lower_rest.len() }
+    let h_idx = lower_rest.find("#") catch { std.NotFound => lower_rest.len() }
+    let auth_end = std.num.min(slash_idx, std.num.min(q_idx, h_idx))
+    let authority: view str = lower_rest[0..auth_end]
+    if authority != "localhost" {
+        fail .InvalidPath { path: raw_uri.clone() }
+    }
+    let tail = "${rest[auth_end..rest.len()]}"
+    sanitize_asset_path(tail)?
+}
+
+/// Resolves a `vasa://localhost/...` request against a slice of static frontend assets.
+pub fn resolve_static_asset(raw_uri: str, assets: [StaticAsset]) -> AssetResponse {
+    let clean = extract_vasa_asset_path(raw_uri) catch {
+        err => return AssetResponse.bad_request(Error.describe(err))
+    }
+    for asset in assets {
+        if asset.path == clean {
+            return AssetResponse.ok(asset.mime.clone(), asset.data.clone())
+        }
+    }
+    AssetResponse.not_found(clean)
 }
 
 /// Maps common static frontend file extensions to their HTTP MIME content types.
 pub fn mime_for_path(path: str) -> str {
-    if path.ends_with(".html") || path.ends_with(".htm") {
+    let lower = ascii_lower(path)
+    if lower.ends_with(".html") || lower.ends_with(".htm") {
         "text/html; charset=utf-8"
-    } else if path.ends_with(".js") || path.ends_with(".mjs") {
+    } else if lower.ends_with(".js") || lower.ends_with(".mjs") {
         "text/javascript; charset=utf-8"
-    } else if path.ends_with(".css") {
+    } else if lower.ends_with(".css") {
         "text/css; charset=utf-8"
-    } else if path.ends_with(".json") {
+    } else if lower.ends_with(".json") {
         "application/json; charset=utf-8"
-    } else if path.ends_with(".svg") {
+    } else if lower.ends_with(".svg") {
         "image/svg+xml"
-    } else if path.ends_with(".png") {
+    } else if lower.ends_with(".png") {
         "image/png"
-    } else if path.ends_with(".jpg") || path.ends_with(".jpeg") {
+    } else if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
         "image/jpeg"
-    } else if path.ends_with(".wasm") {
+    } else if lower.ends_with(".wasm") {
         "application/wasm"
-    } else if path.ends_with(".txt") {
+    } else if lower.ends_with(".txt") {
         "text/plain; charset=utf-8"
     } else {
         "application/octet-stream"

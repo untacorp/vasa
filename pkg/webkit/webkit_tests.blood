@@ -1,7 +1,12 @@
 namespace vasa.webkit
 
-test "run_app dispatches IPC requests through WebViewHost.Fake headlessly" {
+test "run_app_with_assets serves vasa:// assets and enforces capability ACL headlessly" {
     let fake = std.sync.Shared.new_mutex(FakeHostState {
+        uri_requests: [
+            "vasa://localhost/",
+            "vasa://localhost/app.js",
+            "vasa://localhost/%2e%2e/secret",
+        ],
         incoming_ipc: [
             "{\"id\":1,\"cmd\":\"greet\",\"payload\":\"Vasa\"}",
             "{\"id\":2,\"cmd\":\"exec\",\"payload\":\"rm -rf /\"}",
@@ -9,13 +14,16 @@ test "run_app dispatches IPC requests through WebViewHost.Fake headlessly" {
     })
     defer std.sync.Shared.release_mutex(move fake)
 
+    let html_asset = vasa.core.StaticAsset.from_text("index.html", "<h1>Vasa</h1>")?
+    let js_asset = vasa.core.StaticAsset.from_text("app.js", "console.log('vasa')")?
+    let assets = [html_asset, js_asset]
     let config = vasa.core.WindowConfig { title: "Headless Test", width: 800, height: 600 }
     let policy = vasa.core.CapabilityPolicy { allow_all: false, allowed_cmds: ["greet"] }
     let handle = fake.share()
     defer std.sync.Shared.release_mutex(move handle)
 
     provide { WebViewHost.Fake(handle) } {
-        run_app(config, .Html("<h1>hi</h1>"), policy) { cmd, payload =>
+        run_app_with_assets(config, .Uri("vasa://localhost/index.html"), policy, assets) { cmd, payload =>
             if cmd == "greet" {
                 .Ok("Welcome ${payload}")
             } else {
@@ -30,10 +38,130 @@ test "run_app dispatches IPC requests through WebViewHost.Fake headlessly" {
         assert st.opened_titles.len() == 1
         assert st.opened_titles[0] == "Headless Test"
         assert st.loaded_sources.len() == 1
-        assert st.loaded_sources[0] == "html:<h1>hi</h1>"
+        assert st.loaded_sources[0] == "uri:vasa://localhost/index.html"
+        assert st.uri_responses.len() == 3
+        assert st.uri_responses[0].status == 200u16 && st.uri_responses[0].mime == "text/html; charset=utf-8"
+        assert st.uri_responses[1].status == 200u16 && st.uri_responses[1].mime == "text/javascript; charset=utf-8"
+        assert st.uri_responses[2].status == 400u16
         assert st.evaled_scripts.len() == 2
         assert st.evaled_scripts[0].contains("\"ok\":true") && st.evaled_scripts[0].contains("Welcome Vasa")
         assert st.evaled_scripts[1].contains("\"ok\":false") && st.evaled_scripts[1].contains("capability denied")
         assert st.closed
+    }
+}
+
+test "run_app mounts .Html onto vasa://localhost/index.html so IPC origin stays trusted" {
+    let fake = std.sync.Shared.new_mutex(FakeHostState {
+        uri_requests: ["vasa://localhost/index.html"],
+        incoming_ipc: ["{\"id\":5,\"cmd\":\"greet\",\"payload\":\"Inline\"}"],
+    })
+    defer std.sync.Shared.release_mutex(move fake)
+
+    let config = vasa.core.WindowConfig { title: "Inline App", width: 800, height: 600 }
+    let policy = vasa.core.CapabilityPolicy { allow_all: false, allowed_cmds: ["greet"] }
+    let handle = fake.share()
+    defer std.sync.Shared.release_mutex(move handle)
+
+    provide { WebViewHost.Fake(handle) } {
+        run_app(config, .Html("<h1>Inline</h1>"), policy) { _cmd, p => .Ok("Hi ${p}") } catch {
+            err => assert vasa.core.Error.describe(err) == ""
+        }
+    }
+
+    fake.with_mutex { st =>
+        assert st.loaded_sources[0] == "uri:vasa://localhost/index.html"
+        assert st.uri_responses.len() == 1 && st.uri_responses[0].status == 200u16
+        assert st.evaled_scripts.len() == 1
+        assert st.evaled_scripts[0].contains("\"ok\":true") && st.evaled_scripts[0].contains("Hi Inline")
+    }
+}
+
+test "run_app_with_assets denies untrusted page origin and eval_js_for_nav blocks stale nav replies" {
+    let fake = std.sync.Shared.new_mutex(FakeHostState {
+        incoming_ipc: ["{\"id\":9,\"cmd\":\"greet\",\"payload\":\"Phish\"}"],
+    })
+    defer std.sync.Shared.release_mutex(move fake)
+
+    let config = vasa.core.WindowConfig { title: "Untrusted Test", width: 800, height: 600 }
+    let policy = vasa.core.CapabilityPolicy { allow_all: false, allowed_cmds: ["greet"] }
+    let handle = fake.share()
+    defer std.sync.Shared.release_mutex(move handle)
+
+    provide { WebViewHost.Fake(handle) } {
+        run_app_with_assets(config, .Uri("https://evil.example/phish.html"), policy, []) { _cmd, _p =>
+            .Ok("must not run")
+        } catch {
+            err => assert vasa.core.Error.describe(err) == ""
+        }
+
+        // Cross-navigation and origin-drift guards must silently drop stale IPC reply scripts.
+        let s = WebViewHost.open(config)?
+        WebViewHost.load(s, .Uri("vasa://localhost/index.html"))?
+        WebViewHost.eval_js_for_nav(s, 1u64, "vasa://localhost", "stale_nav()")?
+        WebViewHost.eval_js_for_nav(s, 3u64, "https://other.example", "wrong_origin()")?
+        WebViewHost.close(s)
+    }
+
+    fake.with_mutex { st =>
+        assert st.evaled_scripts.len() == 1
+        assert st.evaled_scripts[0].contains("\"ok\":false") && st.evaled_scripts[0].contains("origin denied")
+    }
+}
+
+test "BridgeSys C mailbox allocates 64-hex token and enforces null/bounds safety without display" {
+    provide { vasa.webkit.cabi.BridgeSys, vasa.webkit.cabi.WebKitSys, WebViewHost.GtkWebKit } {
+        let mbox = vasa.webkit.cabi.BridgeSys.vasa_mbox_new(.None, .None, .None, .None, .None)
+        assert mbox is .Some(_)
+        let ro = mbox.map { move p => std.ffi.Ptr.as_const(p) }
+
+        let tok_buf = Vec.filled<u8>(64u64, 0u8)
+        let n = vasa.webkit.cabi.BridgeSys.vasa_mbox_copy_token(ro, mut tok_buf, 64u64)
+        assert n == 64
+        let tok_str = std.text.from_utf8(tok_buf)?
+        assert tok_str.len() == 64
+
+        assert vasa.webkit.cabi.BridgeSys.vasa_mbox_closed(ro) == 0
+        assert vasa.webkit.cabi.BridgeSys.vasa_mbox_peek_len(ro) == -1
+        assert vasa.webkit.cabi.BridgeSys.vasa_mbox_peek_uri_len(ro) == -1
+        assert vasa.webkit.cabi.BridgeSys.vasa_mbox_peek_nav_id(ro) == 0u64
+
+        // Safe no-ops on empty queue / oversized length / invalid session handle.
+        vasa.webkit.cabi.BridgeSys.vasa_mbox_eval_js_for_nav(mbox, 1u64, .Some(c"x"), std.u64.MAX)
+        vasa.webkit.cabi.BridgeSys.vasa_mbox_reject_uri(mbox, .Some(c"none"))
+
+        let null_eval = try {
+            WebViewHost.eval_js(.None, "1+1")?
+            false
+        } catch {
+            vasa.core.Error.Platform { .. } => true
+            vasa.core.Error.Config { .. } | vasa.core.Error.PermissionDenied { .. } | vasa.core.Error.IpcDecode { .. } | vasa.core.Error.InvalidPath { .. } => false
+        }
+        assert null_eval
+
+        let nul_title = try {
+            let _ = WebViewHost.open(vasa.core.WindowConfig { title: "Bad\0Title", width: 800, height: 600 })?
+            false
+        } catch {
+            vasa.core.Error.Platform { .. } => true
+            vasa.core.Error.Config { .. } | vasa.core.Error.PermissionDenied { .. } | vasa.core.Error.IpcDecode { .. } | vasa.core.Error.InvalidPath { .. } => false
+        }
+        assert nul_title
+
+        let nul_ua = try {
+            let _ = WebViewHost.open(vasa.core.WindowConfig {
+                title: "Ok",
+                width: 800,
+                height: 600,
+                user_agent: .Some("Bad\0UA"),
+            })?
+            false
+        } catch {
+            vasa.core.Error.Platform { .. } => true
+            vasa.core.Error.Config { .. } | vasa.core.Error.PermissionDenied { .. } | vasa.core.Error.IpcDecode { .. } | vasa.core.Error.InvalidPath { .. } => false
+        }
+        assert nul_ua
+
+        vasa.webkit.cabi.BridgeSys.vasa_mbox_free(mbox)
+        assert vasa.webkit.cabi.BridgeSys.vasa_mbox_closed(.None) == 1
     }
 }

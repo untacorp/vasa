@@ -1,9 +1,16 @@
 namespace hello_vasa
 
-test "hello_vasa routes greet and ping IPC commands headlessly" {
+test "hello_vasa routes derived commands and vasa:// assets headlessly" {
     let fake = std.sync.Shared.new_mutex(vasa.webkit.FakeHostState {
+        uri_requests: [
+            "vasa://localhost/index.html",
+            "vasa://localhost/style.css",
+            "vasa://localhost/app.js",
+            "vasa://localhost/vasa_api.js",
+            "vasa://localhost/%2e%2e/secret",
+        ],
         incoming_ipc: [
-            "{\"id\":10,\"cmd\":\"greet\",\"payload\":\"Vasa\"}",
+            "{\"id\":10,\"cmd\":\"greet\",\"payload\":\"{\\\"name\\\":\\\"Vasa\\\"}\"}",
             "{\"id\":11,\"cmd\":\"ping\",\"payload\":\"\"}",
             "{\"id\":12,\"cmd\":\"secret\",\"payload\":\"x\"}",
         ],
@@ -23,10 +30,41 @@ test "hello_vasa routes greet and ping IPC commands headlessly" {
 
     fake.with_mutex { st =>
         assert st.opened_titles[0] == "Test Vasa"
+        assert st.loaded_sources[0] == "uri:vasa://localhost/index.html"
+        assert st.uri_responses.len() == 5
+        assert st.uri_responses[0].status == 200u16 && st.uri_responses[0].mime == "text/html; charset=utf-8"
+        assert st.uri_responses[1].status == 200u16 && st.uri_responses[1].mime == "text/css; charset=utf-8"
+        assert st.uri_responses[2].status == 200u16 && st.uri_responses[2].mime == "text/javascript; charset=utf-8"
+        assert st.uri_responses[3].status == 200u16 && st.uri_responses[3].mime == "text/javascript; charset=utf-8"
+        assert st.uri_responses[4].status == 400u16
         assert st.evaled_scripts.len() == 3
         assert st.evaled_scripts[0].contains("Hello from Blood 0.0.25 -> Vasa!")
         assert st.evaled_scripts[1].contains("pong")
         assert st.evaled_scripts[2].contains("capability denied")
+        assert st.closed
+    }
+}
+
+test "hello_vasa router blocks IPC from untrusted page origins" {
+    let fake = std.sync.Shared.new_mutex(vasa.webkit.FakeHostState {
+        incoming_ipc: [
+            "{\"id\":13,\"cmd\":\"greet\",\"payload\":\"{\\\"name\\\":\\\"Spoof\\\"}\"}",
+        ],
+    })
+    defer std.sync.Shared.release_mutex(move fake)
+
+    let h = fake.share()
+    defer std.sync.Shared.release_mutex(move h)
+    let config = vasa.core.WindowConfig { title: "Untrusted Origin Test", width: 800, height: 600 }
+    let router = build_router()
+    let assets = bundled_assets()
+    provide { vasa.webkit.WebViewHost.Fake(h) } {
+        vasa.webkit.run_router(config, .Uri("https://evil.example/"), router, assets)?
+    }
+
+    fake.with_mutex { st =>
+        assert st.evaled_scripts.len() == 1
+        assert st.evaled_scripts[0].contains("\"ok\":false") && st.evaled_scripts[0].contains("origin denied")
         assert st.closed
     }
 }

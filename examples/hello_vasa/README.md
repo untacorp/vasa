@@ -1,8 +1,14 @@
 # `hello_vasa` Example
 
-Interactive desktop WebView app written in pure Blood + HTML/CSS/JS using `vasa.core` and `vasa.webkit` (`WebKit2GTK 4.1` + `GTK 3`) with **zero `std.Unsafe`**.
+Interactive multi-file desktop WebView app written in pure Blood + HTML/CSS/JS using `vasa.core` (`@derive(vasa.core.Command)`, `CommandRouter`), `vasa.webkit` (`vasa://localhost/` custom protocol + `WebKit2GTK 4.1`), and generated frontend bindings from `vasa gen` with **zero `std.Unsafe`**.
 
-## Verify (Headless) & Run (Desktop)
+## Files
+
+- [`src/main.blood`](src/main.blood): `@derive(vasa.core.Command)` handlers (`greet`, `ping`) wired via `CommandRouter` and served over `vasa://localhost/index.html`.
+- [`src/vasa_assets.blood`](src/vasa_assets.blood): Generated embedded frontend asset table (`vasa gen`).
+- [`ui/`](ui/index.html): HTML/CSS/ES module frontend consuming generated `ui/vasa_api.js` (`ui/vasa_api.d.ts` for TypeScript checking).
+
+## Verify (Headless), Regenerate & Run (Desktop)
 
 From the repository root:
 
@@ -10,5 +16,6 @@ From the repository root:
 blood check
 blood lint
 blood test
+blood run vasa.cli.main -- gen --src examples/hello_vasa/src --ui examples/hello_vasa/ui --assets-out examples/hello_vasa/src/vasa_assets.blood --js-out examples/hello_vasa/ui/vasa_api.js --dts-out examples/hello_vasa/ui/vasa_api.d.ts
 blood run hello_vasa.main   # Requires X11 or Wayland display
 ```

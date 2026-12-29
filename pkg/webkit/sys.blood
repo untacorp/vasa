@@ -12,6 +12,14 @@ pub const GTK_WINDOW_TOPLEVEL: GtkWindowType = GtkWindowType { raw: 0 }
 
 @repr(transparent)
 @derive(Copy, Eq, Hash, Show)
+pub struct GtkOrientation {
+    pub raw: u32
+}
+
+pub const GTK_ORIENTATION_VERTICAL: GtkOrientation = GtkOrientation { raw: 1 }
+
+@repr(transparent)
+@derive(Copy, Eq, Hash, Show)
 pub struct GConnectFlags {
     pub raw: u32
 }
@@ -25,6 +33,7 @@ pub struct WebKitUserContentInjectedFrames {
 }
 
 pub const WEBKIT_USER_CONTENT_INJECT_ALL_FRAMES: WebKitUserContentInjectedFrames = WebKitUserContentInjectedFrames { raw: 0 }
+pub const WEBKIT_USER_CONTENT_INJECT_TOP_FRAME: WebKitUserContentInjectedFrames = WebKitUserContentInjectedFrames { raw: 1 }
 
 @repr(transparent)
 @derive(Copy, Eq, Hash, Show)
@@ -37,20 +46,85 @@ pub const WEBKIT_USER_SCRIPT_INJECT_AT_DOCUMENT_START: WebKitUserScriptInjection
 pub extern service BridgeSys {
     fn vasa_mbox_new(
         window: Option<std.ffi.MutPtr<()>>,
+        vbox: Option<std.ffi.MutPtr<()>>,
         webview: Option<std.ffi.MutPtr<()>>,
+        web_context: Option<std.ffi.MutPtr<()>>,
+        ucm: Option<std.ffi.MutPtr<()>>,
     ) -> Option<std.ffi.MutPtr<()>> = "vasa_mbox_new"
+    fn vasa_mbox_retain(mbox: Option<std.ffi.MutPtr<()>>) = "vasa_mbox_retain"
+    fn vasa_mbox_set_signals(
+        mbox: Option<std.ffi.MutPtr<()>>,
+        destroy_id: std.ffi.CULong,
+        load_id: std.ffi.CULong,
+        fail_id: std.ffi.CULong,
+        msg_id: std.ffi.CULong,
+    ) = "vasa_mbox_set_signals"
     fn vasa_mbox_free(mbox: Option<std.ffi.MutPtr<()>>) = "vasa_mbox_free"
-    fn vasa_mbox_window(mbox: Option<std.ffi.MutPtr<()>>) -> Option<std.ffi.MutPtr<()>> = "vasa_mbox_window"
+
+    fn vasa_mbox_copy_token(
+        mbox: Option<std.ffi.Ptr<()>>,
+        @ptr mut out: [u8],
+        cap: u64,
+    ) -> i32 = "vasa_mbox_copy_token"
     fn vasa_mbox_webview(mbox: Option<std.ffi.MutPtr<()>>) -> Option<std.ffi.MutPtr<()>> = "vasa_mbox_webview"
     fn vasa_mbox_closed(mbox: Option<std.ffi.Ptr<()>>) -> i32 = "vasa_mbox_closed"
+    fn vasa_mbox_current_uri_len(mbox: Option<std.ffi.Ptr<()>>) -> i32 = "vasa_mbox_current_uri_len"
+    fn vasa_mbox_copy_current_uri(
+        mbox: Option<std.ffi.Ptr<()>>,
+        @ptr mut out: [u8],
+        cap: u64,
+    ) -> i32 = "vasa_mbox_copy_current_uri"
+
     fn vasa_mbox_peek_len(mbox: Option<std.ffi.Ptr<()>>) -> i32 = "vasa_mbox_peek_len"
+    fn vasa_mbox_peek_nav_id(mbox: Option<std.ffi.Ptr<()>>) -> u64 = "vasa_mbox_peek_nav_id"
+    fn vasa_mbox_peek_origin_len(mbox: Option<std.ffi.Ptr<()>>) -> i32 = "vasa_mbox_peek_origin_len"
+    fn vasa_mbox_copy_origin(
+        mbox: Option<std.ffi.Ptr<()>>,
+        @ptr mut out: [u8],
+        cap: u64,
+    ) -> i32 = "vasa_mbox_copy_origin"
     fn vasa_mbox_pop_into(
         mbox: Option<std.ffi.MutPtr<()>>,
         @ptr mut out: [u8],
         cap: u64,
     ) -> i32 = "vasa_mbox_pop_into"
+    fn vasa_mbox_peek_uri_len(mbox: Option<std.ffi.Ptr<()>>) -> i32 = "vasa_mbox_peek_uri_len"
+    fn vasa_mbox_peek_uri_into(
+        mbox: Option<std.ffi.Ptr<()>>,
+        @ptr mut out: [u8],
+        cap: u64,
+    ) -> i32 = "vasa_mbox_peek_uri_into"
+    fn vasa_mbox_reply_uri(
+        mbox: Option<std.ffi.MutPtr<()>>,
+        status: u16,
+        mime: Option<std.ffi.CStr>,
+        @ptr body: [u8],
+        len: u64,
+    ) = "vasa_mbox_reply_uri"
+    fn vasa_mbox_reject_uri(
+        mbox: Option<std.ffi.MutPtr<()>>,
+        message: Option<std.ffi.CStr>,
+    ) = "vasa_mbox_reject_uri"
+
+    fn vasa_mbox_eval_js(
+        mbox: Option<std.ffi.MutPtr<()>>,
+        script: Option<std.ffi.CStr>,
+        len: u64,
+    ) = "vasa_mbox_eval_js"
+    fn vasa_mbox_eval_js_for_nav(
+        mbox: Option<std.ffi.MutPtr<()>>,
+        expected_nav_id: u64,
+        script: Option<std.ffi.CStr>,
+        len: u64,
+    ) = "vasa_mbox_eval_js_for_nav"
+
     fn vasa_window_destroy_cb() -> Option<std.ffi.CFn<fn()>> = "vasa_window_destroy_cb"
     fn vasa_script_message_cb() -> Option<std.ffi.CFn<fn()>> = "vasa_script_message_cb"
+    fn vasa_uri_scheme_cb() -> Option<std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, Option<std.ffi.MutPtr<()>>)>> = "vasa_uri_scheme_cb"
+    fn vasa_load_changed_cb() -> Option<std.ffi.CFn<fn()>> = "vasa_load_changed_cb"
+    fn vasa_load_failed_cb() -> Option<std.ffi.CFn<fn()>> = "vasa_load_failed_cb"
+    fn vasa_mbox_destroy_cb() -> Option<std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>)>> = "vasa_mbox_destroy_cb"
+    fn vasa_mbox_closure_cb() -> Option<std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, Option<std.ffi.MutPtr<()>>)>> = "vasa_mbox_closure_cb"
 }
 
 pub extern service WebKitSys {
@@ -73,6 +147,14 @@ pub extern service WebKitSys {
     fn gtk_window_set_decorated(window: Option<std.ffi.MutPtr<()>>, setting: i32) = "gtk_window_set_decorated"
     fn gtk_window_fullscreen(window: Option<std.ffi.MutPtr<()>>) = "gtk_window_fullscreen"
     fn gtk_window_unfullscreen(window: Option<std.ffi.MutPtr<()>>) = "gtk_window_unfullscreen"
+    fn gtk_box_new(orientation: GtkOrientation, spacing: i32) -> Option<std.ffi.MutPtr<()>> = "gtk_box_new"
+    fn gtk_box_pack_start(
+        gtk_box: Option<std.ffi.MutPtr<()>>,
+        child: Option<std.ffi.MutPtr<()>>,
+        expand: i32,
+        fill: i32,
+        padding: u32,
+    ) = "gtk_box_pack_start"
     fn gtk_container_add(
         container: Option<std.ffi.MutPtr<()>>,
         widget: Option<std.ffi.MutPtr<()>>,
@@ -80,6 +162,7 @@ pub extern service WebKitSys {
     fn gtk_widget_show_all(widget: Option<std.ffi.MutPtr<()>>) = "gtk_widget_show_all"
     fn gtk_widget_destroy(widget: Option<std.ffi.MutPtr<()>>) = "gtk_widget_destroy"
 
+    fn g_object_unref(object: Option<std.ffi.MutPtr<()>>) = "g_object_unref"
     fn g_signal_connect_data(
         instance: Option<std.ffi.MutPtr<()>>,
         detailed_signal: Option<std.ffi.CStr>,
@@ -89,7 +172,26 @@ pub extern service WebKitSys {
         connect_flags: GConnectFlags,
     ) -> std.ffi.CULong = "g_signal_connect_data"
 
-    fn webkit_user_content_manager_new() -> Option<std.ffi.MutPtr<()>> = "webkit_user_content_manager_new"
+    fn webkit_web_context_new() -> Option<std.ffi.MutPtr<()>> = "webkit_web_context_new"
+    fn webkit_web_context_get_security_manager(
+        context: Option<std.ffi.MutPtr<()>>,
+    ) -> Option<std.ffi.MutPtr<()>> = "webkit_web_context_get_security_manager"
+    fn webkit_security_manager_register_uri_scheme_as_secure(
+        security_manager: Option<std.ffi.MutPtr<()>>,
+        scheme: Option<std.ffi.CStr>,
+    ) = "webkit_security_manager_register_uri_scheme_as_secure"
+    fn webkit_security_manager_register_uri_scheme_as_cors_enabled(
+        security_manager: Option<std.ffi.MutPtr<()>>,
+        scheme: Option<std.ffi.CStr>,
+    ) = "webkit_security_manager_register_uri_scheme_as_cors_enabled"
+    fn webkit_web_context_register_uri_scheme(
+        context: Option<std.ffi.MutPtr<()>>,
+        scheme: Option<std.ffi.CStr>,
+        callback: Option<std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, Option<std.ffi.MutPtr<()>>)>>,
+        user_data: Option<std.ffi.MutPtr<()>>,
+        user_data_destroy_func: Option<std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>)>>,
+    ) = "webkit_web_context_register_uri_scheme"
+
     fn webkit_user_content_manager_register_script_message_handler(
         manager: Option<std.ffi.MutPtr<()>>,
         name: Option<std.ffi.CStr>,
@@ -107,9 +209,12 @@ pub extern service WebKitSys {
     ) -> Option<std.ffi.MutPtr<()>> = "webkit_user_script_new"
     fn webkit_user_script_unref(user_script: Option<std.ffi.MutPtr<()>>) = "webkit_user_script_unref"
 
-    fn webkit_web_view_new_with_user_content_manager(
-        user_content_manager: Option<std.ffi.MutPtr<()>>,
-    ) -> Option<std.ffi.MutPtr<()>> = "webkit_web_view_new_with_user_content_manager"
+    fn webkit_web_view_new_with_context(
+        context: Option<std.ffi.MutPtr<()>>,
+    ) -> Option<std.ffi.MutPtr<()>> = "webkit_web_view_new_with_context"
+    fn webkit_web_view_get_user_content_manager(
+        web_view: Option<std.ffi.MutPtr<()>>,
+    ) -> Option<std.ffi.MutPtr<()>> = "webkit_web_view_get_user_content_manager"
     fn webkit_web_view_load_html(
         web_view: Option<std.ffi.MutPtr<()>>,
         content: Option<std.ffi.CStr>,
@@ -128,14 +233,4 @@ pub extern service WebKitSys {
         settings: Option<std.ffi.MutPtr<()>>,
         user_agent: Option<std.ffi.CStr>,
     ) = "webkit_settings_set_user_agent"
-    fn webkit_web_view_evaluate_javascript(
-        web_view: Option<std.ffi.MutPtr<()>>,
-        script: Option<std.ffi.CStr>,
-        length: std.ffi.CLong,
-        world_name: Option<std.ffi.CStr>,
-        source_uri: Option<std.ffi.CStr>,
-        cancellable: Option<std.ffi.MutPtr<()>>,
-        callback: Option<std.ffi.CFn<fn(Option<std.ffi.MutPtr<()>>, Option<std.ffi.MutPtr<()>>, Option<std.ffi.MutPtr<()>>)>>,
-        user_data: Option<std.ffi.MutPtr<()>>,
-    ) = "webkit_web_view_evaluate_javascript"
 }

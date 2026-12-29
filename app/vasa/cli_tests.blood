@@ -11,6 +11,132 @@ test "CLI scaffolds a new vasa project with valid package.blood and HTML" {
         assert pkg.contains("allow_ffi: true")
         assert html.contains("window.vasa.invoke('greet'")
         assert main_src.contains("WebViewHost.GtkWebKit")
+        assert main_src.contains("vasa.webkit.cabi.BridgeSys")
         assert main_src.contains("vasa.webkit.cabi.WebKitSys")
+
+        let rc_num = run_new(NewArgs { dir: "1.0-my-app", app_name: .None })
+        assert rc_num == 0u8
+        let num_pkg = std.sys.Fs.read_text("1.0-my-app/package.blood")?
+        assert num_pkg.contains("name: \"app_1_0_my_app\"")
+    }
+}
+
+test "vasa gen scans @derive(vasa.core.Command) with idempotency, keywords, block strings, and atomic failure" {
+    provide { std.sys.MemFs, std.sys.SystemStdio } {
+        std.sys.Fs.make_dir_all("demo/src")?
+        std.sys.Fs.make_dir_all("demo/ui/icons")?
+        let src_code = """
+            namespace demo_app
+
+            @derive(std.Json, Eq, Show)
+            pub struct SumReq
+            {
+                pub r#type: str
+                pub nested: Map<Map<str, i64>, Vec<u64>>
+                pub pair: (str, [u8])
+                pub note: Option<str>
+            }
+
+            @derive(cli.Command)
+            pub fn cli_only(x: str) -> str { x }
+
+            /// Computes something.
+            @derive(vasa.core.Command)
+
+            pub fn compute(
+                view req: SumReq,
+            ) -> Vec<u64> fails { vasa.core.Error } {
+                let s = \"\"\"
+            @derive(vasa.core.Command)
+            pub fn fake_inside_string() -> str { "nope" }
+            \"\"\"
+                let _ = s
+                [1u64]
+            }
+
+            @derive(vasa.core.Command)
+            pub fn r#default(r#in: str) -> str{
+                r#in.clone()
+            }
+
+            @derive(vasa.core.Command)
+            pub fn opt_note(note: Option<str>) -> Option<str> {
+                note
+            }
+
+            @derive(vasa.core.Command)
+            pub fn pair_sum(pair: (i64, i64)) -> i64 {
+                pair.0 + pair.1
+            }
+            """
+        std.sys.write_text("demo/src/commands.blood", src_code)?
+        // Pre-seed generated file to prove re-running `vasa gen` ignores existing `assets_out`.
+        std.sys.write_text("demo/src/vasa_assets.blood", "namespace demo_app\npub fn bundled_assets() -> Vec<vasa.core.StaticAsset> { [] }\n")?
+        std.sys.write_text("demo/ui/index.html", "<h1>Hi $${name}</h1>")?
+        let bin_bytes: Vec<u8> = [0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0x00u8, 0xffu8]
+        std.sys.Fs.write("demo/ui/icons/logo.png", bin_bytes)?
+
+        let rc = run_gen(GenArgs {
+            src_dir: "demo/src",
+            ui_dir: "demo/ui",
+            module_ns: .Some("custom_ns"),
+            assets_out: "demo/src/vasa_assets.blood",
+            js_out: "demo/ui/vasa_api.js",
+            dts_out: "demo/ui/vasa_api.d.ts",
+        })
+        assert rc == 0u8
+
+        let dts = std.sys.Fs.read_text("demo/ui/vasa_api.d.ts")?
+        assert dts.contains("  type: string;\n")
+        assert dts.contains("  nested: Record<string, Array<number>>;\n")
+        assert dts.contains("  pair: [string, Array<number>];\n")
+        assert dts.contains("  note?: string | null;\n")
+        assert dts.contains("export function compute(req: SumReq): Promise<Array<number>>;\n")
+        assert dts.contains("export function _default(_in: string): Promise<string>;\n")
+        assert !dts.contains("cli_only") && !dts.contains("fake_inside_string")
+
+        let js = std.sys.Fs.read_text("demo/ui/vasa_api.js")?
+        assert js.contains("export async function compute(req)")
+        assert js.contains("return requireBridge().invoke(\"compute\", JSON.stringify(req === undefined ? null : req));") || js.contains("await requireBridge().invoke(\"compute\", JSON.stringify(req === undefined ? null : req));")
+        assert js.contains("export async function _default(_in)")
+        assert js.contains("return requireBridge().invoke(\"default\", _in);")
+        assert js.contains("export async function opt_note(note)")
+        assert js.contains("requireBridge().invoke(\"opt_note\", JSON.stringify(note === undefined ? null : note));")
+        assert dts.contains("export function pair_sum(pair: [number, number]): Promise<number>;\n")
+        assert !js.contains("JSON.parse(raw);\n}\n\nexport async function cli_only")
+
+        let assets_mod = std.sys.Fs.read_text("demo/src/vasa_assets.blood")?
+        assert assets_mod.contains("namespace custom_ns")
+        assert assets_mod.contains("path: \"icons/logo.png\"")
+        assert assets_mod.contains("0x89u8, 0x50u8, 0x4eu8, 0x47u8, 0x00u8, 0xffu8")
+        assert assets_mod.contains(r#"$${name}"#)
+        assert assets_mod.contains("path: \"vasa_api.js\"")
+        assert !assets_mod.contains("vasa_api.d.ts")
+
+        // Atomic failure: missing ui_dir must not overwrite or create dts/js outputs.
+        let fail_rc = run_gen(GenArgs {
+            src_dir: "demo/src",
+            ui_dir: "demo/missing_ui",
+            module_ns: .None,
+            assets_out: "demo/out_assets.blood",
+            js_out: "demo/out.js",
+            dts_out: "demo/out.d.ts",
+        })
+        assert fail_rc == 1u8
+        assert !(std.sys.Fs.exists("demo/out.d.ts") ?? false)
+        assert !(std.sys.Fs.exists("demo/out.js") ?? false)
+
+        // Multi-parameter @derive(vasa.core.Command) function must fail cleanly.
+        std.sys.Fs.make_dir_all("bad/src")?
+        std.sys.write_text("bad/src/multi.blood", "namespace bad\n@derive(vasa.core.Command)\npub fn bad_multi(a: str, b: i64) -> str { a.clone() }\n")?
+        let multi_rc = run_gen(GenArgs {
+            src_dir: "bad/src",
+            ui_dir: "demo/ui",
+            module_ns: .None,
+            assets_out: "",
+            js_out: "",
+            dts_out: "",
+        })
+        assert multi_rc == 1u8
     }
 }

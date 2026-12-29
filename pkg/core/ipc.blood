@@ -1,4 +1,4 @@
-/// Capability-gated JSON IPC protocol and JS runtime bootstrap for `vasa` WebViews.
+/// Origin-aware, capability-gated JSON IPC protocol and JS runtime bootstrap for `vasa` WebViews.
 namespace vasa.core
 
 @derive(std.Json, Eq, Show)
@@ -16,9 +16,19 @@ pub struct InvokeResponse {
     pub error: Option<str> = .None
 }
 
+/// Raw IPC message together with the page URI and navigation ID reported by the host WebView.
+@derive(Eq, Show)
+pub struct IpcMessage {
+    pub raw_json: str
+    pub origin_uri: str = ""
+    pub nav_id: u64 = 0u64
+}
+
 pub struct CapabilityPolicy {
     pub allow_all: bool = false
     pub allowed_cmds: Vec<str> = []
+    pub allow_all_origins: bool = false
+    pub allowed_origins: Vec<str> = ["vasa://localhost"]
 }
 
 priv fn glob_match(pattern: str, text: str) -> bool {
@@ -33,6 +43,100 @@ priv fn glob_match(pattern: str, text: str) -> bool {
     text.starts_with(prefix) && text.ends_with(suffix)
 }
 
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+priv fn is_scheme_char(b: u8) -> bool {
+    is_ascii_alpha(b) || (b >= '0' && b <= '9') || b == '+' || b == '-' || b == '.'
+}
+
+priv fn valid_port_digits(port: view str) -> bool {
+    if port.is_empty() || port.len() > 5 {
+        return false
+    }
+    for i in 0..port.len() {
+        let b = port.byte(i)
+        if b < '0' || b > '9' {
+            return false
+        }
+    }
+    let n = std.num.parse_u64("${port}") catch {
+        std.Malformed | std.Overflow => return false
+    }
+    n >= 1u64 && n <= 65535u64
+}
+
+priv fn valid_authority(authority: view str) -> bool {
+    if authority.is_empty() {
+        return false
+    }
+    for i in 0..authority.len() {
+        let b = authority.byte(i)
+        if b == '@' || b == '\\' || b == '%' || b <= ' ' || b >= 0x7fu8 {
+            return false
+        }
+    }
+    if authority.starts_with("[") {
+        let bracket = authority.find("]") catch {
+            std.NotFound => return false
+        }
+        if bracket <= 1 {
+            return false
+        }
+        if bracket + 1 == authority.len() {
+            return true
+        }
+        if authority.byte(bracket + 1) != ':' {
+            return false
+        }
+        let port: view str = authority[(bracket + 2)..authority.len()]
+        return valid_port_digits(port)
+    }
+    let colon = authority.find(":") catch {
+        std.NotFound => return true
+    }
+    if colon == 0 {
+        return false
+    }
+    let port: view str = authority[(colon + 1)..authority.len()]
+    valid_port_digits(port)
+}
+
+/// Extracts normalized `scheme://authority` from `raw_uri`, failing closed to `""` on invalid or opaque URIs.
+pub fn extract_origin(raw_uri: str) -> str {
+    let trimmed = raw_uri.trim()
+    let sep = trimmed.find("://") catch {
+        std.NotFound => return ""
+    }
+    if sep == 0 || !is_ascii_alpha(trimmed.byte(0)) {
+        return ""
+    }
+    for i in 1..sep {
+        if !is_scheme_char(trimmed.byte(i)) {
+            return ""
+        }
+    }
+    let after = sep + 3
+    if after >= trimmed.len() {
+        return ""
+    }
+    let tail: view str = trimmed[after..trimmed.len()]
+    let slash_idx = tail.find("/") catch { std.NotFound => tail.len() }
+    let q_idx = tail.find("?") catch { std.NotFound => tail.len() }
+    let h_idx = tail.find("#") catch { std.NotFound => tail.len() }
+    let auth_end = std.num.min(slash_idx, std.num.min(q_idx, h_idx))
+    if auth_end == 0 {
+        return ""
+    }
+    let authority: view str = tail[0..auth_end]
+    if !valid_authority(authority) {
+        return ""
+    }
+    let scheme: view str = trimmed[0..sep]
+    "${ascii_lower("${scheme}")}://${ascii_lower("${authority}")}"
+}
+
 pub fn CapabilityPolicy.allows(policy: view CapabilityPolicy, cmd: str) -> bool {
     if policy.allow_all {
         return true
@@ -45,16 +149,52 @@ pub fn CapabilityPolicy.allows(policy: view CapabilityPolicy, cmd: str) -> bool 
     false
 }
 
-/// Evaluates one raw JSON IPC request under `policy`, invokes `handler`, and returns JS resolution code.
-pub fn dispatch_ipc_json(
+priv fn allows_normalized_origin(policy: view CapabilityPolicy, actual_origin: str) -> bool {
+    if policy.allow_all_origins {
+        return true
+    }
+    if actual_origin.is_empty() {
+        return false
+    }
+    for pat in policy.allowed_origins {
+        let allowed = extract_origin(pat)
+        if !allowed.is_empty() && actual_origin == allowed {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns `true` when `origin_uri` resolves to an origin trusted by `policy`.
+pub fn CapabilityPolicy.allows_origin(policy: view CapabilityPolicy, origin_uri: str) -> bool {
+    if policy.allow_all_origins {
+        return true
+    }
+    let actual = extract_origin(origin_uri)
+    allows_normalized_origin(policy, actual)
+}
+
+/// Evaluates one raw JSON IPC request from `origin_uri` under `policy`, rejecting untrusted origins before dispatch.
+pub fn dispatch_ipc_with_origin(
     raw_json: str,
+    origin_uri: str,
     policy: view CapabilityPolicy,
     handler: (str, str) -> Result<str, str> from { handler },
 ) -> str {
     let req = std.json.decode<InvokeRequest>(raw_json) catch {
         std.json.Bad { .. } => return ""
     }
-    let resp = if !policy.allows(req.cmd) {
+    let origin = extract_origin(origin_uri)
+    let origin_ok = allows_normalized_origin(policy, origin)
+    let resp = if !origin_ok {
+        let shown = if origin.is_empty() { "<untrusted>" } else { origin }
+        InvokeResponse {
+            id: req.id,
+            ok: false,
+            data: "",
+            error: .Some("origin denied for `${shown}`"),
+        }
+    } else if !policy.allows(req.cmd) {
         InvokeResponse {
             id: req.id,
             ok: false,
@@ -80,13 +220,43 @@ pub fn dispatch_ipc_json(
     render_resolve_script(resp)
 }
 
+/// Evaluates one raw JSON IPC request under `policy`, failing closed on origin unless `allow_all_origins` is enabled.
+pub fn dispatch_ipc_json(
+    raw_json: str,
+    policy: view CapabilityPolicy,
+    handler: (str, str) -> Result<str, str> from { handler },
+) -> str {
+    dispatch_ipc_with_origin(raw_json, "", policy, handler)
+}
+
 /// Formats a safe JavaScript snippet delivering `resp` into `window.__vasa._resolve(...)`.
 pub fn render_resolve_script(resp: InvokeResponse) -> str {
     let encoded = std.json.encode<InvokeResponse>(resp)
     "window.__vasa && window.__vasa._resolve(${encoded});"
 }
 
-/// Browser-side JavaScript shim injected at document-start into every `vasa` WebView.
+priv fn escape_js_single(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '\\' {
+            out.push("\\\\")
+        } else if b == '\'' {
+            out.push("\\'")
+        } else if b >= 0x20u8 && b < 0x7fu8 {
+            out.push_byte(b)
+        }
+    }
+    out
+}
+
+/// Browser-side JavaScript shim bound to a non-guessable per-session top-frame `ipc_token`.
+pub fn init_script_with_token(ipc_token: str) -> str {
+    let safe_tok = escape_js_single(ipc_token)
+    "(function(){\n  if (window.__vasa) return;\n  var token = '${safe_tok}';\n  var nextId = 1;\n  var pending = Object.create(null);\n  var listeners = Object.create(null);\n  function postRaw(msg) {\n    if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.__vasa) {\n      var frame = token + ':' + JSON.stringify(msg);\n      window.webkit.messageHandlers.__vasa.postMessage(frame);\n      return true;\n    }\n    return false;\n  }\n  window.__vasa = {\n    _resolve: function(resp) {\n      if (!resp || typeof resp.id !== 'number') return;\n      var p = pending[resp.id];\n      if (!p) return;\n      delete pending[resp.id];\n      if (resp.ok) p.resolve(resp.data);\n      else p.reject(new Error(resp.error || 'ipc failed'));\n    },\n    _emit: function(name, detail) {\n      var list = listeners[name];\n      if (!list) return;\n      for (var i = 0; i < list.length; i++) list[i](detail);\n    }\n  };\n  window.vasa = {\n    invoke: function(cmd, payload) {\n      var id = nextId++;\n      return new Promise(function(resolve, reject) {\n        var text;\n        try {\n          if (payload === undefined) text = '';\n          else if (typeof payload === 'string') text = payload;\n          else text = JSON.stringify(payload);\n          if (typeof text !== 'string') {\n            reject(new Error('vasa IPC payload is not JSON-serializable'));\n            return;\n          }\n        } catch (err) {\n          reject(err instanceof Error ? err : new Error(String(err)));\n          return;\n        }\n        pending[id] = { resolve: resolve, reject: reject };\n        try {\n          if (!postRaw({ id: id, cmd: String(cmd), payload: text })) {\n            delete pending[id];\n            reject(new Error('vasa IPC host bridge unavailable'));\n          }\n        } catch (err) {\n          delete pending[id];\n          reject(err instanceof Error ? err : new Error(String(err)));\n        }\n      });\n    },\n    on: function(name, cb) {\n      if (!listeners[name]) listeners[name] = [];\n      listeners[name].push(cb);\n    }\n  };\n})();"
+}
+
+/// Default browser-side JavaScript bootstrap without a per-session host token.
 pub fn init_script() -> str {
-    "(function(){\n  if (window.__vasa) return;\n  var nextId = 1;\n  var pending = Object.create(null);\n  var listeners = Object.create(null);\n  function postRaw(msg) {\n    if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.__vasa) {\n      window.webkit.messageHandlers.__vasa.postMessage(JSON.stringify(msg));\n      return true;\n    }\n    return false;\n  }\n  window.__vasa = {\n    _resolve: function(resp) {\n      if (!resp || typeof resp.id !== 'number') return;\n      var p = pending[resp.id];\n      if (!p) return;\n      delete pending[resp.id];\n      if (resp.ok) p.resolve(resp.data);\n      else p.reject(new Error(resp.error || 'ipc failed'));\n    },\n    _emit: function(name, detail) {\n      var list = listeners[name];\n      if (!list) return;\n      for (var i = 0; i < list.length; i++) list[i](detail);\n    }\n  };\n  window.vasa = {\n    invoke: function(cmd, payload) {\n      var id = nextId++;\n      var text = typeof payload === 'string' ? payload : JSON.stringify(payload === undefined ? '' : payload);\n      return new Promise(function(resolve, reject) {\n        pending[id] = { resolve: resolve, reject: reject };\n        if (!postRaw({ id: id, cmd: String(cmd), payload: text })) {\n          delete pending[id];\n          reject(new Error('vasa IPC host bridge unavailable'));\n        }\n      });\n    },\n    on: function(name, cb) {\n      if (!listeners[name]) listeners[name] = [];\n      listeners[name].push(cb);\n    }\n  };\n})();"
+    init_script_with_token("")
 }
