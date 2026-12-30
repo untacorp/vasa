@@ -186,3 +186,52 @@ test "BridgeSys multi-window loop manages distinct slots, CloseRequested, Destro
     }
 }
 
+test "BridgeSys Phase C desktop controls, owned string, and dialog/clipboard null guards without display" {
+    if !(std.os.target() is .Linux) {
+        return
+    }
+    provide { vasa.webkit.cabi.BridgeSys, vasa.webkit.cabi.WebKitSys, GtkWebKit } {
+        let mbox = vasa.webkit.cabi.BridgeSys.vasa_mbox_new(.None, .None, .None, .None, .None)
+        assert mbox is .Some(_)
+
+        // NULL-window controls must cleanly no-op without dereferencing.
+        vasa.webkit.cabi.BridgeSys.vasa_mbox_set_position(mbox, 10, 20)
+        vasa.webkit.cabi.BridgeSys.vasa_mbox_center(mbox)
+        vasa.webkit.cabi.BridgeSys.vasa_mbox_minimize(mbox)
+        vasa.webkit.cabi.BridgeSys.vasa_mbox_maximize(mbox)
+        vasa.webkit.cabi.BridgeSys.vasa_mbox_unmaximize(mbox)
+        vasa.webkit.cabi.BridgeSys.vasa_mbox_set_always_on_top(mbox, 1)
+
+        // Invalid actions and owned-string null guards must be safe.
+        assert vasa.webkit.cabi.BridgeSys.vasa_mbox_run_file_dialog(mbox, -1, .None, .None, .None, .None) is .None
+        assert vasa.webkit.cabi.BridgeSys.vasa_mbox_run_file_dialog(mbox, 99, .None, .None, .None, .None) is .None
+        assert vasa.webkit.cabi.BridgeSys.vasa_owned_str_len(.None) == -1
+        let buf = Vec.filled<u8>(8u64, 0u8)
+        assert vasa.webkit.cabi.BridgeSys.vasa_owned_str_copy(.None, mut buf, 8u64) == -1
+        vasa.webkit.cabi.BridgeSys.vasa_owned_str_free(.None)
+        assert vasa.webkit.cabi.BridgeSys.vasa_gtk_clipboard_write(.None) == 0
+
+        // Closed/invalid WindowHandle must reject all Phase C operations cleanly.
+        let invalid = vasa.runtime.WindowHandle.invalid()
+        let dialog_rejected = try {
+            let _ = vasa.runtime.WebViewHost.open_file(invalid, vasa.core.FileDialogOptions {})?
+            false
+        } catch {
+            vasa.core.Error.Platform { .. } => true
+            vasa.core.Error.Config { .. } | vasa.core.Error.PermissionDenied { .. } | vasa.core.Error.IpcDecode { .. } | vasa.core.Error.InvalidPath { .. } => false
+        }
+        assert dialog_rejected
+
+        let clip_rejected = try {
+            let _ = vasa.runtime.WebViewHost.clipboard_read_text(invalid)?
+            false
+        } catch {
+            vasa.core.Error.Platform { .. } => true
+            vasa.core.Error.Config { .. } | vasa.core.Error.PermissionDenied { .. } | vasa.core.Error.IpcDecode { .. } | vasa.core.Error.InvalidPath { .. } => false
+        }
+        assert clip_rejected
+
+        vasa.webkit.cabi.BridgeSys.vasa_mbox_free(mbox)
+    }
+}
+

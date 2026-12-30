@@ -26,6 +26,12 @@ void vasa_mbox_set_window_signals(
     unsigned long focus_in_id,
     unsigned long focus_out_id
 );
+void vasa_mbox_set_desktop_signals(
+    void *mbox,
+    unsigned long configure_id,
+    unsigned long state_id,
+    unsigned long scale_id
+);
 void vasa_mbox_set_intercept_close(void *mbox, int32_t enabled);
 uint64_t vasa_handle_register(void *mbox);
 void *vasa_handle_mbox(uint64_t handle_id);
@@ -38,8 +44,27 @@ void vasa_mbox_set_resizable(void *mbox, int32_t resizable);
 void vasa_mbox_set_decorations(void *mbox, int32_t decorations);
 void vasa_mbox_set_fullscreen(void *mbox, int32_t fullscreen);
 void vasa_mbox_set_visible(void *mbox, int32_t visible);
+void vasa_mbox_set_position(void *mbox, int32_t x, int32_t y);
+void vasa_mbox_center(void *mbox);
+void vasa_mbox_minimize(void *mbox);
+void vasa_mbox_maximize(void *mbox);
+void vasa_mbox_unmaximize(void *mbox);
+void vasa_mbox_set_always_on_top(void *mbox, int32_t always_on_top);
 void vasa_mbox_focus(void *mbox);
 int32_t vasa_mbox_get_size(const void *mbox, int32_t *out_w, int32_t *out_h);
+void *vasa_mbox_run_file_dialog(
+    void *mbox,
+    int32_t action,
+    const char *title,
+    const char *default_dir,
+    const char *default_name,
+    const char *filters_spec
+);
+void *vasa_gtk_clipboard_read(void);
+int32_t vasa_gtk_clipboard_write(const char *text);
+int32_t vasa_owned_str_len(const void *ptr);
+int32_t vasa_owned_str_copy(const void *ptr, uint8_t *out, uint64_t cap);
+void vasa_owned_str_free(void *ptr);
 int32_t vasa_mbox_set_init_script(
     void *mbox,
     const char *script,
@@ -108,6 +133,9 @@ vasa_gcallback_fn vasa_delete_event_cb(void);
 vasa_gcallback_fn vasa_size_allocate_cb(void);
 vasa_gcallback_fn vasa_focus_in_cb(void);
 vasa_gcallback_fn vasa_focus_out_cb(void);
+vasa_gcallback_fn vasa_configure_cb(void);
+vasa_gcallback_fn vasa_window_state_cb(void);
+vasa_gcallback_fn vasa_scale_factor_cb(void);
 vasa_gcallback_fn vasa_script_message_cb(void);
 vasa_uri_scheme_fn vasa_uri_scheme_cb(void);
 vasa_gcallback_fn vasa_load_changed_cb(void);

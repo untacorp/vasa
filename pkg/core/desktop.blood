@@ -1,0 +1,211 @@
+/// Native file-dialog options, extension filter serialization, and OS app data/config directories.
+namespace vasa.core
+
+@derive(Eq, Show)
+pub struct FileFilter {
+    pub name: str
+    pub extensions: Vec<str>
+}
+
+pub struct FileDialogOptions {
+    pub title: Option<str> = .None
+    pub default_directory: Option<str> = .None
+    pub default_name: Option<str> = .None
+    pub filters: Vec<FileFilter> = []
+}
+
+@derive(Copy, Eq, Show)
+pub enum AppDirKind {
+    Data
+    Config
+}
+
+pub struct AppDirEnv {
+    pub xdg_home: Option<str> = .None
+    pub home_dir: Option<str> = .None
+    pub app_data: Option<str> = .None
+    pub local_app_data: Option<str> = .None
+}
+
+priv fn validate_clean_text(label: str, s: str) fails { Error } {
+    for b in std.bytes.of_str(s) {
+        if b == 0u8 || b == '\r' || b == '\n' || b == '\t' {
+            fail .Config { message: "${label} contains invalid NUL or control characters" }
+        }
+    }
+}
+
+priv fn validate_extension(ext: str) -> str fails { Error } {
+    let trimmed = ext.trim()
+    let clean = if trimmed.starts_with(".") {
+        "${trimmed[1..trimmed.len()]}"
+    } else {
+        trimmed
+    }
+    if clean.is_empty() || clean.starts_with(".") || clean.ends_with(".") || clean.contains("..") {
+        fail .Config { message: "invalid file filter extension `${ext}`" }
+    }
+    for b in std.bytes.of_str(clean) {
+        let ok = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '_'
+            || b == '-'
+            || b == '+'
+            || b == '.'
+        if !ok {
+            fail .Config { message: "invalid file filter extension `${ext}`" }
+        }
+    }
+    ascii_lower(clean)
+}
+
+/// Validates file dialog titles, paths, and extension filters.
+pub fn FileDialogOptions.validate(options: view FileDialogOptions) fails { Error } {
+    if options.title is .Some(t) {
+        validate_clean_text("dialog title", t)?
+    }
+    if options.default_directory is .Some(d) {
+        for b in std.bytes.of_str(d) {
+            if b == 0u8 {
+                fail .Config { message: "default_directory contains NUL byte" }
+            }
+        }
+    }
+    if options.default_name is .Some(n) {
+        validate_clean_text("default_name", n)?
+        if n.contains("/") || n.contains("\\") || n == ".." || n == "." || has_unsafe_filename_chars(n) {
+            fail .InvalidPath { path: n.clone() }
+        }
+    }
+    for f in options.filters {
+        validate_clean_text("filter name", f.name)?
+        if f.name.trim().is_empty() {
+            fail .Config { message: "file filter name cannot be empty" }
+        }
+        if f.extensions.len() == 0 {
+            fail .Config { message: "file filter `${f.name}` must list at least one extension" }
+        }
+        for e in f.extensions {
+            let _ = validate_extension(e)?
+        }
+    }
+}
+
+/// Encodes validated dialog filters into `Name\text1,ext2\n...` wire text for OS native bridges.
+pub fn encode_dialog_filters(options: view FileDialogOptions) -> str fails { Error } {
+    options.validate()?
+    let lines: Vec<str> = []
+    for f in options.filters {
+        let exts: Vec<str> = []
+        for e in f.extensions {
+            exts.push(validate_extension(e)?)
+        }
+        lines.push("${f.name.trim()}\t${std.text.join(exts, ",")}")
+    }
+    std.text.join(lines, "\n")
+}
+
+priv fn has_unsafe_filename_chars(s: str) -> bool {
+    for b in std.bytes.of_str(s) {
+        if b == ':' || b == '*' || b == '?' || b == '"' || b == '<' || b == '>' || b == '|' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn validate_app_id(app_id: str) fails { Error } {
+    let clean = app_id.trim()
+    if clean.contains("..") || clean.contains("/") || clean.contains("\\") || has_unsafe_filename_chars(clean) {
+        fail .InvalidPath { path: clean }
+    }
+    if clean.is_empty() || clean == "." || clean.starts_with(".") {
+        fail .Config { message: "invalid app_id `${app_id}`" }
+    }
+    for b in std.bytes.of_str(clean) {
+        if b < 0x20u8 || b == 0x7fu8 {
+            fail .Config { message: "app_id contains control characters" }
+        }
+    }
+}
+
+/// Pure cross-platform XDG / Apple / Windows application directory resolver for testing and host wrappers.
+pub fn resolve_app_dir_for(
+    os: std.os.Os,
+    kind: AppDirKind,
+    app_id: str,
+    env: view AppDirEnv,
+) -> str fails { Error } {
+    validate_app_id(app_id)?
+    let clean_id = app_id.trim()
+    match os {
+        .Linux | .Wasm => {
+            let base = match env.xdg_home {
+                .Some(v) if !v.trim().is_empty() => v.trim()
+                _ => match env.home_dir {
+                    .Some(h) if !h.trim().is_empty() => {
+                        let suffix = match kind {
+                            .Data => ".local/share"
+                            .Config => ".config"
+                        }
+                        std.path.join_in(.Posix, h.trim(), suffix)
+                    }
+                    _ => fail .Platform { message: "unable to determine Linux XDG or HOME directory" }
+                }
+            }
+            std.path.join_in(.Posix, base, clean_id)
+        }
+        .MacOs => {
+            let home = match env.home_dir {
+                .Some(h) if !h.trim().is_empty() => h.trim()
+                _ => fail .Platform { message: "HOME environment variable is not set on macOS" }
+            }
+            let app_sup = std.path.join_in(.Posix, home, "Library/Application Support")
+            std.path.join_in(.Posix, app_sup, clean_id)
+        }
+        .Windows => {
+            let base = match kind {
+                .Data => match env.local_app_data {
+                    .Some(v) if !v.trim().is_empty() => v.trim()
+                    _ => match env.app_data {
+                        .Some(r) if !r.trim().is_empty() => r.trim()
+                        _ => fail .Platform { message: "LOCALAPPDATA and APPDATA are unset on Windows" }
+                    }
+                }
+                .Config => match env.app_data {
+                    .Some(r) if !r.trim().is_empty() => r.trim()
+                    _ => match env.local_app_data {
+                        .Some(v) if !v.trim().is_empty() => v.trim()
+                        _ => fail .Platform { message: "APPDATA and LOCALAPPDATA are unset on Windows" }
+                    }
+                }
+            }
+            std.path.join_in(.Windows, base, clean_id)
+        }
+    }
+}
+
+/// Returns the platform-appropriate per-user application data directory for `app_id`.
+pub fn app_data_dir(app_id: str) -> str needs { std.sys.Env } fails { Error } {
+    let os = std.os.target()
+    let env = AppDirEnv {
+        xdg_home: if os is .Linux { std.sys.Env.var("XDG_DATA_HOME") } else { .None },
+        home_dir: std.sys.Env.var("HOME"),
+        app_data: if os is .Windows { std.sys.Env.var("APPDATA") } else { .None },
+        local_app_data: if os is .Windows { std.sys.Env.var("LOCALAPPDATA") } else { .None },
+    }
+    resolve_app_dir_for(os, .Data, app_id, env)?
+}
+
+/// Returns the platform-appropriate per-user application config directory for `app_id`.
+pub fn app_config_dir(app_id: str) -> str needs { std.sys.Env } fails { Error } {
+    let os = std.os.target()
+    let env = AppDirEnv {
+        xdg_home: if os is .Linux { std.sys.Env.var("XDG_CONFIG_HOME") } else { .None },
+        home_dir: std.sys.Env.var("HOME"),
+        app_data: if os is .Windows { std.sys.Env.var("APPDATA") } else { .None },
+        local_app_data: if os is .Windows { std.sys.Env.var("LOCALAPPDATA") } else { .None },
+    }
+    resolve_app_dir_for(os, .Config, app_id, env)?
+}

@@ -27,6 +27,9 @@ test "WebView2Sys mailbox guards compile cross-platform and verify C ABI on Wind
             assert vasa.webview2.cabi.WebView2Sys.vasa_wv2_loop_window_count(ro_lp) == 0u64
             vasa.webview2.cabi.WebView2Sys.vasa_wv2_loop_free(lp)
             assert vasa.webview2.cabi.WebView2Sys.vasa_wv2_mbox_closed(.None) == 1
+            assert vasa.webview2.cabi.WebView2Sys.vasa_wv2_owned_str_len(.None) == -1
+            assert vasa.webview2.cabi.WebView2Sys.vasa_wv2_mbox_run_file_dialog(.None, 99, .None, .None, .None, .None) is .None
+            assert vasa.webview2.cabi.WebView2Sys.vasa_wv2_clipboard_write(.None) == 0
         }
     } else {
         assert !(std.os.target() is .Windows)

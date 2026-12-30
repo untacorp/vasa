@@ -102,6 +102,31 @@ pub extern service WebView2Sys {
     ) = "vasa_wv2_mbox_set_visible"
 
     @target(os: "windows")
+    fn vasa_wv2_mbox_set_position(
+        mbox: Option<std.ffi.MutPtr<()>>,
+        x: i32,
+        y: i32,
+    ) = "vasa_wv2_mbox_set_position"
+
+    @target(os: "windows")
+    fn vasa_wv2_mbox_center(mbox: Option<std.ffi.MutPtr<()>>) = "vasa_wv2_mbox_center"
+
+    @target(os: "windows")
+    fn vasa_wv2_mbox_minimize(mbox: Option<std.ffi.MutPtr<()>>) = "vasa_wv2_mbox_minimize"
+
+    @target(os: "windows")
+    fn vasa_wv2_mbox_maximize(mbox: Option<std.ffi.MutPtr<()>>) = "vasa_wv2_mbox_maximize"
+
+    @target(os: "windows")
+    fn vasa_wv2_mbox_unmaximize(mbox: Option<std.ffi.MutPtr<()>>) = "vasa_wv2_mbox_unmaximize"
+
+    @target(os: "windows")
+    fn vasa_wv2_mbox_set_always_on_top(
+        mbox: Option<std.ffi.MutPtr<()>>,
+        always_on_top: i32,
+    ) = "vasa_wv2_mbox_set_always_on_top"
+
+    @target(os: "windows")
     fn vasa_wv2_mbox_focus(mbox: Option<std.ffi.MutPtr<()>>) = "vasa_wv2_mbox_focus"
 
     @target(os: "windows")
@@ -110,6 +135,35 @@ pub extern service WebView2Sys {
         @ptr mut out_w: [i32],
         @ptr mut out_h: [i32],
     ) -> i32 = "vasa_wv2_mbox_get_size"
+
+    @target(os: "windows")
+    fn vasa_wv2_mbox_run_file_dialog(
+        mbox: Option<std.ffi.MutPtr<()>>,
+        action: i32,
+        title: Option<std.ffi.CStr>,
+        default_dir: Option<std.ffi.CStr>,
+        default_name: Option<std.ffi.CStr>,
+        filters_spec: Option<std.ffi.CStr>,
+    ) -> Option<std.ffi.MutPtr<()>> = "vasa_wv2_mbox_run_file_dialog"
+
+    @target(os: "windows")
+    fn vasa_wv2_clipboard_read() -> Option<std.ffi.MutPtr<()>> = "vasa_wv2_clipboard_read"
+
+    @target(os: "windows")
+    fn vasa_wv2_clipboard_write(text: Option<std.ffi.CStr>) -> i32 = "vasa_wv2_clipboard_write"
+
+    @target(os: "windows")
+    fn vasa_wv2_owned_str_len(ptr: Option<std.ffi.Ptr<()>>) -> i32 = "vasa_wv2_owned_str_len"
+
+    @target(os: "windows")
+    fn vasa_wv2_owned_str_copy(
+        ptr: Option<std.ffi.Ptr<()>>,
+        @ptr mut out: [u8],
+        cap: u64,
+    ) -> i32 = "vasa_wv2_owned_str_copy"
+
+    @target(os: "windows")
+    fn vasa_wv2_owned_str_free(ptr: Option<std.ffi.MutPtr<()>>) = "vasa_wv2_owned_str_free"
 
     @target(os: "windows")
     fn vasa_wv2_mbox_set_init_script(

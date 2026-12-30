@@ -257,8 +257,20 @@ test "AppLoop manages multiple windows, dynamic controls, CloseRequested, Resize
                         seen_events.push("resized:${wid.raw}:${width}x${height}")
                         .Continue
                     }
+                    .Moved { x, y } => {
+                        seen_events.push("moved:${wid.raw}:${x},${y}")
+                        .Continue
+                    }
                     .Focused(f) => {
                         seen_events.push("focused:${wid.raw}:${f}")
+                        .Continue
+                    }
+                    .Minimized(m) => {
+                        seen_events.push("minimized:${wid.raw}:${m}")
+                        .Continue
+                    }
+                    .ScaleFactorChanged { scale_factor } => {
+                        seen_events.push("scale:${wid.raw}:${scale_factor}")
                         .Continue
                     }
                     .CloseRequested => {
@@ -511,4 +523,85 @@ test "run_api and AppLoop.run_api route IPC through @derive(vasa.core.Api) servi
     }
 
     count2.with_mutex { n => assert n == 17i64 }
+}
+
+test "AppLoop Phase C window controls, native dialogs, clipboard, and extra WindowEvents work headlessly" {
+    let fake = std.sync.Shared.new_mutex(FakeHostState {
+        dialog_open_results: [.Some("/home/user/notes.md"), .None],
+        dialog_save_results: [.Some("/home/user/export.txt")],
+        dialog_folder_results: [.Some("/home/user/projects")],
+    })
+    defer std.sync.Shared.release_mutex(move fake)
+    let h = fake.share()
+    defer std.sync.Shared.release_mutex(move h)
+
+    let cfg = vasa.core.WindowConfig { title: "Desktop Controls", width: 800, height: 600 }
+    let seen: Vec<str> = []
+
+    provide { WebViewHost.Fake(h) } {
+        let app = AppLoop.new()?
+        let w = app.open_window(cfg, .Html("<h1>Hi</h1>"), vasa.core.CapabilityPolicy {}, [])?
+
+        app.set_position(w, 150, 90)?
+        app.center(w)?
+        app.minimize(w)?
+        app.maximize(w)?
+        app.unmaximize(w)?
+        app.set_always_on_top(w, true)?
+
+        let f_opts = vasa.core.FileDialogOptions {
+            title: .Some("Pick File"),
+            filters: [vasa.core.FileFilter { name: "Docs", extensions: ["md", "txt"] }],
+        }
+        assert (app.open_file(w, f_opts)? ?? "") == "/home/user/notes.md"
+        assert (app.open_file(w, f_opts)?) is .None
+        assert (app.save_file(w, vasa.core.FileDialogOptions { default_name: .Some("out.txt") })? ?? "") == "/home/user/export.txt"
+        assert (app.open_folder(w, vasa.core.FileDialogOptions { title: .Some("Dir") })? ?? "") == "/home/user/projects"
+
+        app.clipboard_write_text(w, "hello clipboard")?
+        assert (app.clipboard_read_text(w)? ?? "") == "hello clipboard"
+
+        fake.with_mutex { mut st =>
+            st.loop_events.push(HostLoopEvent {
+                window_id: w,
+                kind: .Window(.ScaleFactorChanged { scale_factor: 2.0 }),
+            })
+            st.loop_events.push(HostLoopEvent {
+                window_id: w,
+                kind: .Window(.CloseRequested),
+            })
+        }
+
+        app.run(
+            { _wid, _req => vasa.core.NavigationDecision.Allow },
+            { _wid, _cmd, _p => .Ok("") },
+            { mut a, wid, evt =>
+                match evt {
+                    .Moved { x, y } => seen.push("moved:${x},${y}")
+                    .Minimized(m) => seen.push("min:${m}")
+                    .ScaleFactorChanged { scale_factor } => seen.push("scale:${scale_factor}")
+                    .CloseRequested => {
+                        a.close_window(wid)
+                        return .Exit
+                    }
+                    .Resized { .. } | .Focused(_) | .Destroyed => {}
+                }
+                .Continue
+            },
+        )?
+    }
+
+    fake.with_mutex { st =>
+        let .Some(ws) = st.windows.get_view(1u64) else { assert false }
+        assert ws.x == 150 && ws.y == 90 && ws.centered
+        assert !ws.minimized && !ws.maximized && ws.always_on_top
+        assert ws.scale_factor == 2.0
+        assert (st.clipboard_text ?? "") == "hello clipboard"
+        assert st.dialog_calls.len() == 4u64
+        assert st.dialog_calls[0].contains("open_file:Pick File:Docs\tmd,txt")
+    }
+    assert seen.contains("moved:150,90")
+    assert seen.contains("min:true")
+    assert seen.contains("min:false")
+    assert seen.len() >= 4u64
 }

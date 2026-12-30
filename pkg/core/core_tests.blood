@@ -494,3 +494,91 @@ test "@derive(Api) generates service dispatch, policy, and composable ApiRouter 
         assert direct == .Ok("{\"sum\":20}")
     }
 }
+
+test "FileDialogOptions, extra WindowEvent variants, and OS app_data_dir/app_config_dir work safely" {
+    assert WindowEvent.Moved { x: 120, y: 80 } == WindowEvent.Moved { x: 120, y: 80 }
+    assert WindowEvent.Minimized(true) != WindowEvent.Minimized(false)
+    assert WindowEvent.ScaleFactorChanged { scale_factor: 1.5 } == WindowEvent.ScaleFactorChanged { scale_factor: 1.5 }
+
+    let opts = FileDialogOptions {
+        title: .Some("Select Document"),
+        default_directory: .Some("/tmp"),
+        default_name: .Some("notes.txt"),
+        filters: [
+            FileFilter { name: "Text & Markdown", extensions: [".TXT", "md"] },
+        ],
+    }
+    let encoded = encode_dialog_filters(opts)?
+    assert encoded == "Text & Markdown\ttxt,md"
+
+    let bad_ext = try {
+        let _ = encode_dialog_filters(FileDialogOptions {
+            filters: [FileFilter { name: "Bad", extensions: ["*.*"] }],
+        })?
+        false
+    } catch {
+        Error.Config { .. } => true
+        Error.PermissionDenied { .. } | Error.IpcDecode { .. } | Error.InvalidPath { .. } | Error.Platform { .. } => false
+    }
+    assert bad_ext
+
+    let lnx_data = resolve_app_dir_for(.Linux, .Data, "com.untacorp.demo", AppDirEnv {
+        xdg_home: .Some("/home/user/.xdg-data"),
+        home_dir: .Some("/home/user"),
+    })?
+    assert lnx_data == "/home/user/.xdg-data/com.untacorp.demo"
+
+    let lnx_cfg = resolve_app_dir_for(.Linux, .Config, "com.untacorp.demo", AppDirEnv {
+        home_dir: .Some("/home/user"),
+    })?
+    assert lnx_cfg == "/home/user/.config/com.untacorp.demo"
+
+    let mac_data = resolve_app_dir_for(.MacOs, .Data, "com.untacorp.demo", AppDirEnv {
+        home_dir: .Some("/Users/dev"),
+    })?
+    assert mac_data == "/Users/dev/Library/Application Support/com.untacorp.demo"
+
+    let win_cfg = resolve_app_dir_for(.Windows, .Config, "com.untacorp.demo", AppDirEnv {
+        app_data: .Some("C:\\Users\\dev\\AppData\\Roaming"),
+        local_app_data: .Some("C:\\Users\\dev\\AppData\\Local"),
+    })?
+    assert win_cfg == "C:\\Users\\dev\\AppData\\Roaming\\com.untacorp.demo"
+
+    let bad_id = try {
+        let _ = resolve_app_dir_for(.Linux, .Data, "../escape", AppDirEnv { home_dir: .Some("/home/u") })?
+        false
+    } catch {
+        Error.InvalidPath { .. } => true
+        Error.Config { .. } | Error.PermissionDenied { .. } | Error.IpcDecode { .. } | Error.Platform { .. } => false
+    }
+    assert bad_id
+
+    let bad_ext2 = try {
+        let _ = encode_dialog_filters(FileDialogOptions {
+            filters: [FileFilter { name: "Dots", extensions: [".."] }],
+        })?
+        false
+    } catch {
+        Error.Config { .. } => true
+        Error.PermissionDenied { .. } | Error.IpcDecode { .. } | Error.InvalidPath { .. } | Error.Platform { .. } => false
+    }
+    assert bad_ext2
+
+    let bad_name = try {
+        FileDialogOptions.validate(FileDialogOptions { default_name: .Some("C:evil.txt") })?
+        false
+    } catch {
+        Error.InvalidPath { .. } => true
+        Error.Config { .. } | Error.PermissionDenied { .. } | Error.IpcDecode { .. } | Error.Platform { .. } => false
+    }
+    assert bad_name
+
+    let bad_id2 = try {
+        let _ = resolve_app_dir_for(.Windows, .Data, "C:escape", AppDirEnv { app_data: .Some("C:\\AppData") })?
+        false
+    } catch {
+        Error.InvalidPath { .. } => true
+        Error.Config { .. } | Error.PermissionDenied { .. } | Error.IpcDecode { .. } | Error.Platform { .. } => false
+    }
+    assert bad_id2
+}

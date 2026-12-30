@@ -175,8 +175,64 @@ pub fn AppLoop.set_visible(app: AppLoop, window_id: vasa.core.WindowId, visible:
     WebViewHost.set_visible(app.require_handle(window_id)?, visible)?
 }
 
+pub fn AppLoop.set_position(app: AppLoop, window_id: vasa.core.WindowId, x: i32, y: i32) needs { WebViewHost } fails { vasa.core.Error } {
+    WebViewHost.set_position(app.require_handle(window_id)?, x, y)?
+}
+
+pub fn AppLoop.center(app: AppLoop, window_id: vasa.core.WindowId) needs { WebViewHost } fails { vasa.core.Error } {
+    WebViewHost.center(app.require_handle(window_id)?)?
+}
+
+pub fn AppLoop.minimize(app: AppLoop, window_id: vasa.core.WindowId) needs { WebViewHost } fails { vasa.core.Error } {
+    WebViewHost.minimize(app.require_handle(window_id)?)?
+}
+
+pub fn AppLoop.maximize(app: AppLoop, window_id: vasa.core.WindowId) needs { WebViewHost } fails { vasa.core.Error } {
+    WebViewHost.maximize(app.require_handle(window_id)?)?
+}
+
+pub fn AppLoop.unmaximize(app: AppLoop, window_id: vasa.core.WindowId) needs { WebViewHost } fails { vasa.core.Error } {
+    WebViewHost.unmaximize(app.require_handle(window_id)?)?
+}
+
+pub fn AppLoop.set_always_on_top(app: AppLoop, window_id: vasa.core.WindowId, on_top: bool) needs { WebViewHost } fails { vasa.core.Error } {
+    WebViewHost.set_always_on_top(app.require_handle(window_id)?, on_top)?
+}
+
 pub fn AppLoop.focus(app: AppLoop, window_id: vasa.core.WindowId) needs { WebViewHost } fails { vasa.core.Error } {
     WebViewHost.focus(app.require_handle(window_id)?)?
+}
+
+pub fn AppLoop.open_file(
+    app: AppLoop,
+    window_id: vasa.core.WindowId,
+    options: view vasa.core.FileDialogOptions,
+) -> Option<str> needs { WebViewHost } fails { vasa.core.Error } {
+    WebViewHost.open_file(app.require_handle(window_id)?, options)?
+}
+
+pub fn AppLoop.save_file(
+    app: AppLoop,
+    window_id: vasa.core.WindowId,
+    options: view vasa.core.FileDialogOptions,
+) -> Option<str> needs { WebViewHost } fails { vasa.core.Error } {
+    WebViewHost.save_file(app.require_handle(window_id)?, options)?
+}
+
+pub fn AppLoop.open_folder(
+    app: AppLoop,
+    window_id: vasa.core.WindowId,
+    options: view vasa.core.FileDialogOptions,
+) -> Option<str> needs { WebViewHost } fails { vasa.core.Error } {
+    WebViewHost.open_folder(app.require_handle(window_id)?, options)?
+}
+
+pub fn AppLoop.clipboard_read_text(app: AppLoop, window_id: vasa.core.WindowId) -> Option<str> needs { WebViewHost } fails { vasa.core.Error } {
+    WebViewHost.clipboard_read_text(app.require_handle(window_id)?)?
+}
+
+pub fn AppLoop.clipboard_write_text(app: AppLoop, window_id: vasa.core.WindowId, text: str) needs { WebViewHost } fails { vasa.core.Error } {
+    WebViewHost.clipboard_write_text(app.require_handle(window_id)?, text)?
 }
 
 pub fn AppLoop.current_size(app: AppLoop, window_id: vasa.core.WindowId) -> (i32, i32) needs { WebViewHost } fails { vasa.core.Error } {

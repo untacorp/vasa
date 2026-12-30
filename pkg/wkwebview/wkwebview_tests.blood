@@ -27,6 +27,9 @@ test "WKBridgeSys mailbox guards compile cross-platform and verify C ABI on macO
             assert vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_loop_window_count(ro_lp) == 0u64
             vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_loop_free(lp)
             assert vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_mbox_closed(.None) == 1
+            assert vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_owned_str_len(.None) == -1
+            assert vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_mbox_run_file_dialog(.None, 99, .None, .None, .None, .None) is .None
+            assert vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_clipboard_write(.None) == 0
         }
     } else {
         assert !(std.os.target() is .MacOs)

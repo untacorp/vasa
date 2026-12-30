@@ -71,7 +71,47 @@ extern void gtk_window_set_resizable(void *window, int32_t resizable);
 extern void gtk_window_set_decorated(void *window, int32_t setting);
 extern void gtk_window_fullscreen(void *window);
 extern void gtk_window_unfullscreen(void *window);
+extern void gtk_window_move(void *window, int32_t x, int32_t y);
+extern void gtk_window_get_position(void *window, int32_t *root_x, int32_t *root_y);
+extern void gtk_window_set_position(void *window, int32_t position);
+extern void gtk_window_iconify(void *window);
+extern void gtk_window_maximize(void *window);
+extern void gtk_window_unmaximize(void *window);
+extern void gtk_window_set_keep_above(void *window, int32_t setting);
 extern void gtk_window_present(void *window);
+extern int32_t gtk_widget_get_scale_factor(void *widget);
+extern void *gtk_widget_get_window(void *widget);
+extern void *gtk_widget_get_display(void *widget);
+extern void *gdk_display_get_default(void);
+extern void *gdk_display_get_primary_monitor(void *display);
+extern void *gdk_display_get_monitor_at_window(void *display, void *window);
+typedef struct {
+    int32_t x;
+    int32_t y;
+    int32_t width;
+    int32_t height;
+} vasa_gdk_rect_t;
+extern void gdk_monitor_get_workarea(void *monitor, vasa_gdk_rect_t *dest);
+extern uint32_t gdk_window_get_state(void *window);
+extern int32_t gtk_init_check(int32_t *argc, char ***argv);
+extern void *gtk_clipboard_get_default(void *display);
+extern void gtk_clipboard_set_text(void *clipboard, const char *text, int32_t len);
+extern char *gtk_clipboard_wait_for_text(void *clipboard);
+extern void *gtk_file_chooser_native_new(
+    const char *title,
+    void *parent,
+    int32_t action,
+    const char *accept_label,
+    const char *cancel_label
+);
+extern int32_t gtk_native_dialog_run(void *dialog);
+extern int32_t gtk_file_chooser_set_current_folder(void *chooser, const char *filename);
+extern void gtk_file_chooser_set_current_name(void *chooser, const char *name);
+extern void gtk_file_chooser_add_filter(void *chooser, void *filter);
+extern char *gtk_file_chooser_get_filename(void *chooser);
+extern void *gtk_file_filter_new(void);
+extern void gtk_file_filter_set_name(void *filter, const char *name);
+extern void gtk_file_filter_add_pattern(void *filter, const char *pattern);
 extern int32_t gtk_show_uri_on_window(
     void *parent,
     const char *uri,
@@ -120,11 +160,16 @@ enum {
     VASA_EVT_RESIZED = 4,
     VASA_EVT_FOCUSED = 5,
     VASA_EVT_CLOSE_REQUESTED = 6,
-    VASA_EVT_DESTROYED = 7
+    VASA_EVT_DESTROYED = 7,
+    VASA_EVT_MOVED = 8,
+    VASA_EVT_MINIMIZED = 9,
+    VASA_EVT_SCALE_CHANGED = 10
 };
 
 enum {
-    VASA_GDK_FOCUS_CHANGE_MASK = 1 << 14
+    VASA_GDK_FOCUS_CHANGE_MASK = 1 << 14,
+    VASA_GDK_WINDOW_STATE_ICONIFIED = 1 << 1,
+    VASA_GTK_RESPONSE_ACCEPT = -3
 };
 
 typedef struct vasa_loop_evt {
@@ -165,6 +210,9 @@ typedef struct {
     unsigned long size_alloc_sig_id;
     unsigned long focus_in_sig_id;
     unsigned long focus_out_sig_id;
+    unsigned long configure_sig_id;
+    unsigned long state_sig_id;
+    unsigned long scale_sig_id;
     uint64_t nav_id;
     int32_t ref_count;
     int32_t closed;
@@ -178,6 +226,11 @@ typedef struct {
     int32_t last_width;
     int32_t last_height;
     int32_t last_focused;
+    int32_t last_x;
+    int32_t last_y;
+    int32_t has_last_pos;
+    int32_t last_minimized;
+    int32_t last_scale_milli;
     char ipc_token[65];
 } vasa_mbox_t;
 
@@ -672,6 +725,9 @@ static void vasa_on_window_destroy(void *widget, void *data) {
         m->size_alloc_sig_id = 0;
         m->focus_in_sig_id = 0;
         m->focus_out_sig_id = 0;
+        m->configure_sig_id = 0;
+        m->state_sig_id = 0;
+        m->scale_sig_id = 0;
         if (m->loop != NULL && m->loop_window_id != 0) {
             vasa_loop_push_evt(m->loop, m->loop_window_id, VASA_EVT_DESTROYED, 0, 0);
         }
@@ -746,6 +802,72 @@ static int32_t vasa_on_focus_out_event(void *widget, void *event, void *data) {
         }
     }
     return 0;
+}
+
+static int32_t vasa_on_configure_event(void *widget, void *event, void *data) {
+    (void)event;
+    vasa_mbox_t *m = (vasa_mbox_t *)data;
+    if (m == NULL || m->window == NULL || widget != m->window
+        || __atomic_load_n(&m->closed, __ATOMIC_ACQUIRE)
+        || __atomic_load_n(&m->released, __ATOMIC_ACQUIRE)) {
+        return 0;
+    }
+    int32_t x = 0;
+    int32_t y = 0;
+    gtk_window_get_position(m->window, &x, &y);
+    if (!m->has_last_pos || x != m->last_x || y != m->last_y) {
+        m->has_last_pos = 1;
+        m->last_x = x;
+        m->last_y = y;
+        if (m->loop != NULL && m->loop_window_id != 0) {
+            vasa_loop_push_evt(m->loop, m->loop_window_id, VASA_EVT_MOVED, x, y);
+        }
+    }
+    return 0;
+}
+
+static int32_t vasa_on_window_state_event(void *widget, void *event, void *data) {
+    (void)event;
+    vasa_mbox_t *m = (vasa_mbox_t *)data;
+    if (m == NULL || m->window == NULL || widget != m->window
+        || __atomic_load_n(&m->closed, __ATOMIC_ACQUIRE)
+        || __atomic_load_n(&m->released, __ATOMIC_ACQUIRE)) {
+        return 0;
+    }
+    void *gdk_win = gtk_widget_get_window(m->window);
+    if (gdk_win == NULL) {
+        return 0;
+    }
+    uint32_t state = gdk_window_get_state(gdk_win);
+    int32_t minimized = (state & (uint32_t)VASA_GDK_WINDOW_STATE_ICONIFIED) != 0u ? 1 : 0;
+    if (minimized != m->last_minimized) {
+        m->last_minimized = minimized;
+        if (m->loop != NULL && m->loop_window_id != 0) {
+            vasa_loop_push_evt(m->loop, m->loop_window_id, VASA_EVT_MINIMIZED, minimized, 0);
+        }
+    }
+    return 0;
+}
+
+static void vasa_on_scale_factor_notify(void *object, void *pspec, void *data) {
+    (void)pspec;
+    vasa_mbox_t *m = (vasa_mbox_t *)data;
+    if (m == NULL || m->window == NULL || object != m->window
+        || __atomic_load_n(&m->closed, __ATOMIC_ACQUIRE)
+        || __atomic_load_n(&m->released, __ATOMIC_ACQUIRE)) {
+        return;
+    }
+    int32_t scale = gtk_widget_get_scale_factor(m->window);
+    if (scale <= 0 || scale > INT32_MAX / 1000) {
+        return;
+    }
+    int32_t milli = scale * 1000;
+    if (milli != m->last_scale_milli) {
+        m->last_scale_milli = milli;
+        if (m->loop != NULL && m->loop_window_id != 0) {
+            vasa_loop_push_evt(m->loop, m->loop_window_id, VASA_EVT_SCALE_CHANGED, milli, 0);
+        }
+    }
 }
 
 static int32_t vasa_is_safe_external_uri_c(const char *uri) {
@@ -1202,6 +1324,27 @@ void vasa_mbox_set_window_signals(
     }
 }
 
+void vasa_mbox_set_desktop_signals(
+    void *mbox,
+    unsigned long configure_id,
+    unsigned long state_id,
+    unsigned long scale_id
+) {
+    vasa_mbox_t *m = (vasa_mbox_t *)mbox;
+    if (m == NULL) {
+        return;
+    }
+    m->configure_sig_id = configure_id;
+    m->state_sig_id = state_id;
+    m->scale_sig_id = scale_id;
+    if (m->window != NULL) {
+        int32_t scale = gtk_widget_get_scale_factor(m->window);
+        if (scale > 0 && scale <= INT32_MAX / 1000) {
+            m->last_scale_milli = scale * 1000;
+        }
+    }
+}
+
 void vasa_mbox_set_intercept_close(void *mbox, int32_t enabled) {
     vasa_mbox_t *m = (vasa_mbox_t *)mbox;
     if (m != NULL) {
@@ -1275,6 +1418,242 @@ void vasa_mbox_set_visible(void *mbox, int32_t visible) {
     }
 }
 
+void vasa_mbox_set_position(void *mbox, int32_t x, int32_t y) {
+    vasa_mbox_t *m = (vasa_mbox_t *)mbox;
+    if (vasa_mbox_window_live(m)) {
+        gtk_window_move(m->window, x, y);
+    }
+}
+
+void vasa_mbox_center(void *mbox) {
+    vasa_mbox_t *m = (vasa_mbox_t *)mbox;
+    if (!vasa_mbox_window_live(m)) {
+        return;
+    }
+    int32_t w = 0;
+    int32_t h = 0;
+    gtk_window_get_size(m->window, &w, &h);
+    void *disp = gtk_widget_get_display(m->window);
+    if (disp == NULL) {
+        disp = gdk_display_get_default();
+    }
+    void *gdk_win = gtk_widget_get_window(m->window);
+    void *mon = NULL;
+    if (disp != NULL && gdk_win != NULL) {
+        mon = gdk_display_get_monitor_at_window(disp, gdk_win);
+    }
+    if (mon == NULL && disp != NULL) {
+        mon = gdk_display_get_primary_monitor(disp);
+    }
+    if (mon != NULL) {
+        vasa_gdk_rect_t rect = {0, 0, 0, 0};
+        gdk_monitor_get_workarea(mon, &rect);
+        if (rect.width > 0 && rect.height > 0) {
+            int32_t cx = rect.x + (rect.width > w ? (rect.width - w) / 2 : 0);
+            int32_t cy = rect.y + (rect.height > h ? (rect.height - h) / 2 : 0);
+            gtk_window_move(m->window, cx, cy);
+            return;
+        }
+    }
+    gtk_window_set_position(m->window, 1);
+}
+
+void vasa_mbox_minimize(void *mbox) {
+    vasa_mbox_t *m = (vasa_mbox_t *)mbox;
+    if (vasa_mbox_window_live(m)) {
+        gtk_window_iconify(m->window);
+    }
+}
+
+void vasa_mbox_maximize(void *mbox) {
+    vasa_mbox_t *m = (vasa_mbox_t *)mbox;
+    if (vasa_mbox_window_live(m)) {
+        gtk_window_maximize(m->window);
+    }
+}
+
+void vasa_mbox_unmaximize(void *mbox) {
+    vasa_mbox_t *m = (vasa_mbox_t *)mbox;
+    if (vasa_mbox_window_live(m)) {
+        gtk_window_unmaximize(m->window);
+    }
+}
+
+void vasa_mbox_set_always_on_top(void *mbox, int32_t always_on_top) {
+    vasa_mbox_t *m = (vasa_mbox_t *)mbox;
+    if (vasa_mbox_window_live(m)) {
+        gtk_window_set_keep_above(m->window, always_on_top != 0 ? 1 : 0);
+    }
+}
+
+static char *vasa_dup_malloc_len(const char *s, size_t len) {
+    char *out = (char *)malloc(len + 1);
+    if (out == NULL) {
+        return NULL;
+    }
+    if (len > 0) {
+        memcpy(out, s, len);
+    }
+    out[len] = '\0';
+    return out;
+}
+
+static void vasa_add_dialog_filters(void *dlg, const char *filters_spec) {
+    if (dlg == NULL || filters_spec == NULL || filters_spec[0] == '\0') {
+        return;
+    }
+    const char *cur = filters_spec;
+    while (*cur != '\0') {
+        const char *nl = strchr(cur, '\n');
+        size_t line_len = nl != NULL ? (size_t)(nl - cur) : strlen(cur);
+        if (line_len > 0) {
+            const char *tab = (const char *)memchr(cur, '\t', line_len);
+            if (tab != NULL) {
+                size_t name_len = (size_t)(tab - cur);
+                const char *exts = tab + 1;
+                size_t exts_len = line_len - name_len - 1;
+                char *name = vasa_dup_malloc_len(cur, name_len);
+                if (name != NULL) {
+                    void *flt = gtk_file_filter_new();
+                    if (flt != NULL) {
+                        gtk_file_filter_set_name(flt, name);
+                        size_t pos = 0;
+                        while (pos < exts_len) {
+                            size_t next = pos;
+                            while (next < exts_len && exts[next] != ',') {
+                                next++;
+                            }
+                            size_t elen = next - pos;
+                            if (elen > 0 && elen < (size_t)(SIZE_MAX - 3)) {
+                                char *pat = (char *)malloc(elen + 3);
+                                if (pat != NULL) {
+                                    pat[0] = '*';
+                                    pat[1] = '.';
+                                    memcpy(pat + 2, exts + pos, elen);
+                                    pat[elen + 2] = '\0';
+                                    gtk_file_filter_add_pattern(flt, pat);
+                                    free(pat);
+                                }
+                            }
+                            pos = next + 1;
+                        }
+                        gtk_file_chooser_add_filter(dlg, flt);
+                    }
+                    free(name);
+                }
+            }
+        }
+        if (nl == NULL) {
+            break;
+        }
+        cur = nl + 1;
+    }
+}
+
+void *vasa_mbox_run_file_dialog(
+    void *mbox,
+    int32_t action,
+    const char *title,
+    const char *default_dir,
+    const char *default_name,
+    const char *filters_spec
+) {
+    if (action < 0 || action > 2 || gtk_init_check(NULL, NULL) == 0) {
+        return NULL;
+    }
+    void *parent = NULL;
+    if (mbox != NULL) {
+        vasa_mbox_t *m = (vasa_mbox_t *)mbox;
+        if (!vasa_mbox_window_live(m)) {
+            return NULL;
+        }
+        parent = m->window;
+    }
+    const char *eff_title = title;
+    if (eff_title == NULL || eff_title[0] == '\0') {
+        eff_title = action == 0 ? "Open File" : (action == 1 ? "Save File" : "Select Folder");
+    }
+    void *dlg = gtk_file_chooser_native_new(eff_title, parent, action, NULL, NULL);
+    if (dlg == NULL) {
+        return NULL;
+    }
+    if (default_dir != NULL && default_dir[0] != '\0') {
+        gtk_file_chooser_set_current_folder(dlg, default_dir);
+    }
+    if (action == 1 && default_name != NULL && default_name[0] != '\0') {
+        gtk_file_chooser_set_current_name(dlg, default_name);
+    }
+    if (action != 2) {
+        vasa_add_dialog_filters(dlg, filters_spec);
+    }
+    int32_t resp = gtk_native_dialog_run(dlg);
+    char *result = NULL;
+    if (resp == VASA_GTK_RESPONSE_ACCEPT) {
+        char *fn = gtk_file_chooser_get_filename(dlg);
+        if (fn != NULL) {
+            result = vasa_dup_malloc_len(fn, strlen(fn));
+            g_free(fn);
+        }
+    }
+    g_object_unref(dlg);
+    return result;
+}
+
+void *vasa_gtk_clipboard_read(void) {
+    if (gtk_init_check(NULL, NULL) == 0) {
+        return NULL;
+    }
+    void *disp = gdk_display_get_default();
+    if (disp == NULL) {
+        return NULL;
+    }
+    void *cb = gtk_clipboard_get_default(disp);
+    if (cb == NULL) {
+        return NULL;
+    }
+    char *txt = gtk_clipboard_wait_for_text(cb);
+    if (txt == NULL) {
+        return NULL;
+    }
+    char *out = vasa_dup_malloc_len(txt, strlen(txt));
+    g_free(txt);
+    return out;
+}
+
+int32_t vasa_gtk_clipboard_write(const char *text) {
+    if (text == NULL || gtk_init_check(NULL, NULL) == 0) {
+        return 0;
+    }
+    void *disp = gdk_display_get_default();
+    if (disp == NULL) {
+        return 0;
+    }
+    void *cb = gtk_clipboard_get_default(disp);
+    if (cb == NULL) {
+        return 0;
+    }
+    gtk_clipboard_set_text(cb, text, -1);
+    return 1;
+}
+
+int32_t vasa_owned_str_len(const void *ptr) {
+    if (ptr == NULL) {
+        return -1;
+    }
+    return vasa_str_len_clamped((const char *)ptr);
+}
+
+int32_t vasa_owned_str_copy(const void *ptr, uint8_t *out, uint64_t cap) {
+    if (ptr == NULL || out == NULL) {
+        return -1;
+    }
+    return vasa_copy_str_into((const char *)ptr, out, cap);
+}
+
+void vasa_owned_str_free(void *ptr) {
+    free(ptr);
+}
+
 void vasa_mbox_focus(void *mbox) {
     vasa_mbox_t *m = (vasa_mbox_t *)mbox;
     if (vasa_mbox_window_live(m)) {
@@ -1341,6 +1720,9 @@ static void vasa_mbox_shutdown_widgets(vasa_mbox_t *m) {
         vasa_disconnect_if_connected(m->window, &m->size_alloc_sig_id);
         vasa_disconnect_if_connected(m->window, &m->focus_in_sig_id);
         vasa_disconnect_if_connected(m->window, &m->focus_out_sig_id);
+        vasa_disconnect_if_connected(m->window, &m->configure_sig_id);
+        vasa_disconnect_if_connected(m->window, &m->state_sig_id);
+        vasa_disconnect_if_connected(m->window, &m->scale_sig_id);
         vasa_disconnect_if_connected(m->window, &m->destroy_sig_id);
         void *win = m->window;
         m->window = NULL;
@@ -2126,6 +2508,18 @@ vasa_gcallback_fn vasa_focus_in_cb(void) {
 
 vasa_gcallback_fn vasa_focus_out_cb(void) {
     return (vasa_gcallback_fn)vasa_on_focus_out_event;
+}
+
+vasa_gcallback_fn vasa_configure_cb(void) {
+    return (vasa_gcallback_fn)vasa_on_configure_event;
+}
+
+vasa_gcallback_fn vasa_window_state_cb(void) {
+    return (vasa_gcallback_fn)vasa_on_window_state_event;
+}
+
+vasa_gcallback_fn vasa_scale_factor_cb(void) {
+    return (vasa_gcallback_fn)vasa_on_scale_factor_notify;
 }
 
 vasa_gcallback_fn vasa_script_message_cb(void) {

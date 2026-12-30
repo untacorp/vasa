@@ -1,10 +1,12 @@
 #import <Cocoa/Cocoa.h>
+#import <CoreFoundation/CoreFoundation.h>
 #import <WebKit/WebKit.h>
 
 #include "bridge_macos.h"
 
 #include <ctype.h>
 #include <limits.h>
+#include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -17,7 +19,10 @@ enum {
     VASA_EVT_RESIZED = 4,
     VASA_EVT_FOCUSED = 5,
     VASA_EVT_CLOSE_REQUESTED = 6,
-    VASA_EVT_DESTROYED = 7
+    VASA_EVT_DESTROYED = 7,
+    VASA_EVT_MOVED = 8,
+    VASA_EVT_MINIMIZED = 9,
+    VASA_EVT_SCALE_CHANGED = 10
 };
 
 typedef struct vasa_wk_ipc_node {
@@ -29,7 +34,7 @@ typedef struct vasa_wk_ipc_node {
 
 typedef struct vasa_wk_uri_node {
     struct vasa_wk_uri_node *next;
-    id<WKURLSchemeTask> task;
+    CFTypeRef task;
     char *uri;
     int32_t stopped;
 } vasa_wk_uri_node_t;
@@ -38,7 +43,7 @@ typedef void (^vasa_wk_nav_handler_t)(WKNavigationActionPolicy);
 
 typedef struct vasa_wk_nav_node {
     struct vasa_wk_nav_node *next;
-    vasa_wk_nav_handler_t decision_handler;
+    CFTypeRef decision_handler;
     char *uri;
     int32_t kind;
 } vasa_wk_nav_node_t;
@@ -81,10 +86,10 @@ typedef struct {
     pthread_mutex_t lock;
     int32_t lock_init;
 
-    NSWindow *window;
-    WKWebView *webview;
-    WKUserContentController *ucm;
-    VasaWKDelegate *delegate;
+    CFTypeRef window;
+    CFTypeRef webview;
+    CFTypeRef ucm;
+    CFTypeRef delegate;
 
     vasa_wk_loop_t *loop;
     uint64_t loop_window_id;
@@ -102,6 +107,11 @@ typedef struct {
     int32_t last_width;
     int32_t last_height;
     int32_t last_focused;
+    int32_t last_x;
+    int32_t last_y;
+    int32_t has_last_pos;
+    int32_t last_minimized;
+    int32_t last_scale_milli;
     char *current_uri;
     char ipc_token[65];
 } vasa_wk_mbox_t;
@@ -118,7 +128,13 @@ struct vasa_wk_loop {
     size_t slot_cap;
     vasa_wk_loop_evt_t *evt_head;
     vasa_wk_loop_evt_t *evt_tail;
+#define VASA_WK_WIN(m) ((__bridge NSWindow *)((m)->window))
+#define VASA_WK_WV(m)  ((__bridge WKWebView *)((m)->webview))
+#define VASA_WK_UCM(m) ((__bridge WKUserContentController *)((m)->ucm))
+#define VASA_WK_DEL(m) ((__bridge VasaWKDelegate *)((m)->delegate))
+
     uint64_t next_id;
+    atomic_int ref_count;
     atomic_int freed;
 };
 
@@ -295,11 +311,27 @@ static void vasa_wk_clear_allow_patterns_locked(vasa_wk_mbox_t *m) {
     m->restrict_origins = 0;
 }
 
+static void vasa_wk_loop_retain(vasa_wk_loop_t *lp) {
+    if (lp != NULL) {
+        atomic_fetch_add_explicit(&lp->ref_count, 1, memory_order_relaxed);
+    }
+}
+
+static void vasa_wk_loop_release(vasa_wk_loop_t *lp) {
+    if (lp != NULL && atomic_fetch_sub_explicit(&lp->ref_count, 1, memory_order_acq_rel) == 1) {
+        pthread_mutex_destroy(&lp->lock);
+        free(lp);
+    }
+}
+
 static void vasa_wk_loop_push_evt(vasa_wk_mbox_t *m, int32_t kind, int32_t arg0, int32_t arg1) {
     if (m == NULL || m->loop == NULL || m->loop_window_id == 0) {
         return;
     }
     vasa_wk_loop_t *lp = m->loop;
+    if (atomic_load_explicit(&lp->freed, memory_order_acquire)) {
+        return;
+    }
     vasa_wk_loop_evt_t *ev = (vasa_wk_loop_evt_t *)calloc(1, sizeof(vasa_wk_loop_evt_t));
     if (ev == NULL) {
         return;
@@ -362,22 +394,24 @@ static void vasa_wk_mbox_cancel_pending(vasa_wk_mbox_t *m) {
         while (u_head != NULL) {
             vasa_wk_uri_node_t *u = u_head;
             u_head = u->next;
-            if (u->task != nil && !u->stopped) {
+            id<WKURLSchemeTask> task = (id<WKURLSchemeTask>)CFBridgingRelease(u->task);
+            u->task = NULL;
+            if (task != nil && !u->stopped) {
                 NSError *err = [NSError errorWithDomain:@"vasa.wkwebview"
                                                    code:NSURLErrorCancelled
                                                userInfo:@{NSLocalizedDescriptionKey: @"WebView closed"}];
-                [u->task didFailWithError:err];
+                [task didFailWithError:err];
             }
-            u->task = nil;
             free(u->uri);
             free(u);
         }
         while (n_head != NULL) {
             vasa_wk_nav_node_t *nv = n_head;
             n_head = nv->next;
-            if (nv->decision_handler != nil) {
-                nv->decision_handler(WKNavigationActionPolicyCancel);
-                nv->decision_handler = nil;
+            vasa_wk_nav_handler_t handler = (vasa_wk_nav_handler_t)CFBridgingRelease(nv->decision_handler);
+            nv->decision_handler = NULL;
+            if (handler != nil) {
+                handler(WKNavigationActionPolicyCancel);
             }
             free(nv->uri);
             free(nv);
@@ -409,10 +443,22 @@ static void vasa_wk_mbox_destroy(vasa_wk_mbox_t *m) {
     }
     @autoreleasepool {
         vasa_wk_mbox_cleanup_queues(m);
-        m->window = nil;
-        m->webview = nil;
-        m->ucm = nil;
-        m->delegate = nil;
+        if (m->window != NULL) {
+            (void)CFBridgingRelease(m->window);
+            m->window = NULL;
+        }
+        if (m->webview != NULL) {
+            (void)CFBridgingRelease(m->webview);
+            m->webview = NULL;
+        }
+        if (m->ucm != NULL) {
+            (void)CFBridgingRelease(m->ucm);
+            m->ucm = NULL;
+        }
+        if (m->delegate != NULL) {
+            (void)CFBridgingRelease(m->delegate);
+            m->delegate = NULL;
+        }
         if (m->lock_init) {
             pthread_mutex_destroy(&m->lock);
         }
@@ -553,14 +599,17 @@ static void vasa_wk_loop_remove_and_notify_close(vasa_wk_mbox_t *m);
         [urlSchemeTask didFailWithError:err];
         return;
     }
-    node->task = urlSchemeTask;
+    node->task = CFBridgingRetain(urlSchemeTask);
     node->uri = vasa_wk_strdup(uri);
     if (node->uri == NULL) {
         NSError *err = [NSError errorWithDomain:@"vasa.wkwebview"
                                            code:NSURLErrorResourceUnavailable
                                        userInfo:@{NSLocalizedDescriptionKey: @"Out of memory"}];
         [urlSchemeTask didFailWithError:err];
-        node->task = nil;
+        if (node->task != NULL) {
+            (void)CFBridgingRelease(node->task);
+            node->task = NULL;
+        }
         free(node);
         return;
     }
@@ -584,7 +633,7 @@ static void vasa_wk_loop_remove_and_notify_close(vasa_wk_mbox_t *m);
     }
     pthread_mutex_lock(&m->lock);
     for (vasa_wk_uri_node_t *n = m->uri_head; n != NULL; n = n->next) {
-        if (n->task == urlSchemeTask) {
+        if (n->task == (__bridge CFTypeRef)urlSchemeTask) {
             n->stopped = 1;
             break;
         }
@@ -679,7 +728,7 @@ decidePolicyForNavigationAction:(WKNavigationAction *)navigationAction
         decisionHandler(WKNavigationActionPolicyCancel);
         return;
     }
-    node->decision_handler = [decisionHandler copy];
+    node->decision_handler = CFBridgingRetain([decisionHandler copy]);
     node->uri = vasa_wk_strdup(uri);
     node->kind = (navigationAction.targetFrame == nil) ? 1 : 0;
 
@@ -719,7 +768,7 @@ createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
     }
     __weak WKWebView *weakWv = webView;
     NSURL *capturedUrl = url;
-    node->decision_handler = [^(WKNavigationActionPolicy policy) {
+    node->decision_handler = CFBridgingRetain([^(WKNavigationActionPolicy policy) {
         if (policy == WKNavigationActionPolicyAllow && capturedUrl != nil) {
             WKWebView *strongWv = weakWv;
             if (strongWv != nil && self.mbox != NULL && !atomic_load_explicit(&self.mbox->closed, memory_order_acquire)) {
@@ -739,7 +788,7 @@ createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
                 [strongWv loadRequest:[NSURLRequest requestWithURL:capturedUrl]];
             }
         }
-    } copy];
+    } copy]);
     node->uri = vasa_wk_strdup(uri);
     node->kind = 1;
 
@@ -776,15 +825,15 @@ createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
     if (!was_closed) {
         vasa_wk_loop_remove_and_notify_close(m);
     }
-    if (m->ucm != nil) {
-        [m->ucm removeScriptMessageHandlerForName:@"__vasa"];
+    if (m->ucm != NULL) {
+        [VASA_WK_UCM(m) removeScriptMessageHandlerForName:@"__vasa"];
     }
-    if (m->webview != nil) {
-        m->webview.navigationDelegate = nil;
-        m->webview.UIDelegate = nil;
+    if (m->webview != NULL) {
+        VASA_WK_WV(m).navigationDelegate = nil;
+        VASA_WK_WV(m).UIDelegate = nil;
     }
-    if (m->window != nil) {
-        m->window.delegate = nil;
+    if (m->window != NULL) {
+        VASA_WK_WIN(m).delegate = nil;
     }
     vasa_wk_mbox_cancel_pending(m);
 }
@@ -792,10 +841,10 @@ createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
 - (void)windowDidResize:(NSNotification *)notification {
     (void)notification;
     vasa_wk_mbox_t *m = self.mbox;
-    if (m == NULL || m->window == nil || atomic_load_explicit(&m->closed, memory_order_acquire)) {
+    if (m == NULL || m->window == NULL || atomic_load_explicit(&m->closed, memory_order_acquire)) {
         return;
     }
-    NSSize sz = m->window.contentView.bounds.size;
+    NSSize sz = VASA_WK_WIN(m).contentView.bounds.size;
     int32_t w = (int32_t)(sz.width + 0.5);
     int32_t h = (int32_t)(sz.height + 0.5);
     if (w > 0 && h > 0 && (w != m->last_width || h != m->last_height)) {
@@ -826,6 +875,76 @@ createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration
     if (m->last_focused != 0) {
         m->last_focused = 0;
         vasa_wk_loop_push_evt(m, VASA_EVT_FOCUSED, 0, 0);
+    }
+}
+
+static CGFloat vasa_wk_primary_screen_height(void) {
+    NSArray<NSScreen *> *screens = [NSScreen screens];
+    if (screens.count > 0) {
+        return screens[0].frame.size.height;
+    }
+    NSScreen *main = [NSScreen mainScreen];
+    return main != nil ? main.frame.size.height : 0.0;
+}
+
+- (void)windowDidMove:(NSNotification *)notification {
+    (void)notification;
+    vasa_wk_mbox_t *m = self.mbox;
+    if (m == NULL || m->window == NULL || atomic_load_explicit(&m->closed, memory_order_acquire)) {
+        return;
+    }
+    NSRect frame = VASA_WK_WIN(m).frame;
+    CGFloat screen_h = vasa_wk_primary_screen_height();
+    int32_t x = (int32_t)llround(frame.origin.x);
+    int32_t y = (screen_h > 0.0)
+        ? (int32_t)llround(screen_h - (frame.origin.y + frame.size.height))
+        : (int32_t)llround(frame.origin.y);
+    if (!m->has_last_pos || x != m->last_x || y != m->last_y) {
+        m->has_last_pos = 1;
+        m->last_x = x;
+        m->last_y = y;
+        vasa_wk_loop_push_evt(m, VASA_EVT_MOVED, x, y);
+    }
+}
+
+- (void)windowDidMiniaturize:(NSNotification *)notification {
+    (void)notification;
+    vasa_wk_mbox_t *m = self.mbox;
+    if (m == NULL || atomic_load_explicit(&m->closed, memory_order_acquire)) {
+        return;
+    }
+    if (m->last_minimized != 1) {
+        m->last_minimized = 1;
+        vasa_wk_loop_push_evt(m, VASA_EVT_MINIMIZED, 1, 0);
+    }
+}
+
+- (void)windowDidDeminiaturize:(NSNotification *)notification {
+    (void)notification;
+    vasa_wk_mbox_t *m = self.mbox;
+    if (m == NULL || atomic_load_explicit(&m->closed, memory_order_acquire)) {
+        return;
+    }
+    if (m->last_minimized != 0) {
+        m->last_minimized = 0;
+        vasa_wk_loop_push_evt(m, VASA_EVT_MINIMIZED, 0, 0);
+    }
+}
+
+- (void)windowDidChangeBackingProperties:(NSNotification *)notification {
+    (void)notification;
+    vasa_wk_mbox_t *m = self.mbox;
+    if (m == NULL || m->window == NULL || atomic_load_explicit(&m->closed, memory_order_acquire)) {
+        return;
+    }
+    CGFloat s = [VASA_WK_WIN(m) backingScaleFactor];
+    if (s <= 0.0) {
+        return;
+    }
+    int32_t milli = (int32_t)llround(s * 1000.0);
+    if (milli > 0 && milli != m->last_scale_milli) {
+        m->last_scale_milli = milli;
+        vasa_wk_loop_push_evt(m, VASA_EVT_SCALE_CHANGED, milli, 0);
     }
 }
 
@@ -919,10 +1038,12 @@ void *vasa_wk_window_open(
         [webview setUIDelegate:delegate];
         [window setContentView:webview];
 
-        m->window = window;
-        m->webview = webview;
-        m->ucm = ucm;
-        m->delegate = delegate;
+        m->window = CFBridgingRetain(window);
+        m->webview = CFBridgingRetain(webview);
+        m->ucm = CFBridgingRetain(ucm);
+        m->delegate = CFBridgingRetain(delegate);
+        CGFloat initial_scale = [window backingScaleFactor];
+        m->last_scale_milli = initial_scale > 0.0 ? (int32_t)llround(initial_scale * 1000.0) : 1000;
 
         if (visible) {
             [window makeKeyAndOrderFront:nil];
@@ -944,6 +1065,7 @@ static void vasa_wk_loop_remove_and_notify_close(vasa_wk_mbox_t *m) {
         return;
     }
     int push_destroyed = 0;
+    int release_loop_ref = 0;
     pthread_mutex_lock(&lp->lock);
     for (size_t i = 0; i < lp->slot_count; i++) {
         if (lp->slots[i].id == wid) {
@@ -954,6 +1076,7 @@ static void vasa_wk_loop_remove_and_notify_close(vasa_wk_mbox_t *m) {
                 slot_mbox->loop = NULL;
                 slot_mbox->loop_window_id = 0;
             }
+            release_loop_ref = 1;
             if (!atomic_load_explicit(&lp->freed, memory_order_acquire)) {
                 push_destroyed = 1;
             }
@@ -977,6 +1100,35 @@ static void vasa_wk_loop_remove_and_notify_close(vasa_wk_mbox_t *m) {
         }
     }
     pthread_mutex_unlock(&lp->lock);
+    if (release_loop_ref) {
+        vasa_wk_loop_release(lp);
+    }
+}
+
+static void vasa_wk_shutdown_widgets(vasa_wk_mbox_t *m) {
+    if (m == NULL) {
+        return;
+    }
+    @autoreleasepool {
+        atomic_store_explicit(&m->closed, 1, memory_order_release);
+        if (m->delegate != NULL) {
+            [VASA_WK_DEL(m) detachMbox];
+        }
+        if (m->ucm != NULL) {
+            [VASA_WK_UCM(m) removeAllUserScripts];
+            [VASA_WK_UCM(m) removeScriptMessageHandlerForName:@"__vasa"];
+        }
+        if (m->webview != NULL) {
+            VASA_WK_WV(m).navigationDelegate = nil;
+            VASA_WK_WV(m).UIDelegate = nil;
+        }
+        if (m->window != NULL) {
+            VASA_WK_WIN(m).delegate = nil;
+            [VASA_WK_WIN(m) orderOut:nil];
+            [VASA_WK_WIN(m) close];
+        }
+        vasa_wk_mbox_cancel_pending(m);
+    }
 }
 
 static void vasa_wk_dispose_released(vasa_wk_mbox_t *m) {
@@ -986,23 +1138,7 @@ static void vasa_wk_dispose_released(vasa_wk_mbox_t *m) {
     @autoreleasepool {
         atomic_store_explicit(&m->closed, 1, memory_order_release);
         vasa_wk_loop_remove_and_notify_close(m);
-        if (m->delegate != nil) {
-            [m->delegate detachMbox];
-        }
-        if (m->ucm != nil) {
-            [m->ucm removeAllUserScripts];
-            [m->ucm removeScriptMessageHandlerForName:@"__vasa"];
-        }
-        if (m->webview != nil) {
-            m->webview.navigationDelegate = nil;
-            m->webview.UIDelegate = nil;
-        }
-        if (m->window != nil) {
-            m->window.delegate = nil;
-            [m->window orderOut:nil];
-            [m->window close];
-        }
-        vasa_wk_mbox_cancel_pending(m);
+        vasa_wk_shutdown_widgets(m);
         vasa_wk_mbox_release_ref(m);
     }
 }
@@ -1044,6 +1180,11 @@ uint64_t vasa_wk_handle_register(void *mbox) {
         return 0;
     }
     pthread_mutex_lock(&g_wk_handle_lock);
+    if (atomic_load_explicit(&m->closed, memory_order_acquire)
+        || atomic_load_explicit(&m->released, memory_order_acquire)) {
+        pthread_mutex_unlock(&g_wk_handle_lock);
+        return 0;
+    }
     if (m->handle_id != 0) {
         uint64_t existing = m->handle_id;
         pthread_mutex_unlock(&g_wk_handle_lock);
@@ -1061,7 +1202,10 @@ uint64_t vasa_wk_handle_register(void *mbox) {
         g_wk_handle_cap = next_cap;
     }
     uint64_t hid = g_wk_next_handle_id++;
-    if (g_wk_next_handle_id == 0) {
+    if (hid == 0 || hid == UINT64_MAX) {
+        hid = 1;
+        g_wk_next_handle_id = 2;
+    } else if (g_wk_next_handle_id == 0 || g_wk_next_handle_id == UINT64_MAX) {
         g_wk_next_handle_id = 1;
     }
     m->handle_id = hid;
@@ -1124,13 +1268,13 @@ void vasa_wk_handle_close(uint64_t handle_id) {
 void vasa_wk_mbox_load_html(void *mbox, const char *html) {
     @autoreleasepool {
         vasa_wk_mbox_t *m = (vasa_wk_mbox_t *)mbox;
-        if (m == NULL || m->webview == nil || html == NULL || vasa_wk_mbox_closed(m)) {
+        if (m == NULL || m->webview == NULL || html == NULL || vasa_wk_mbox_closed(m)) {
             return;
         }
         NSString *nsHtml = [NSString stringWithUTF8String:html];
         NSURL *base = [NSURL URLWithString:@"vasa://localhost/"];
         if (nsHtml != nil) {
-            [m->webview loadHTMLString:nsHtml baseURL:base];
+            [VASA_WK_WV(m) loadHTMLString:nsHtml baseURL:base];
         }
     }
 }
@@ -1138,13 +1282,13 @@ void vasa_wk_mbox_load_html(void *mbox, const char *html) {
 void vasa_wk_mbox_load_uri(void *mbox, const char *uri) {
     @autoreleasepool {
         vasa_wk_mbox_t *m = (vasa_wk_mbox_t *)mbox;
-        if (m == NULL || m->webview == nil || uri == NULL || vasa_wk_mbox_closed(m)) {
+        if (m == NULL || m->webview == NULL || uri == NULL || vasa_wk_mbox_closed(m)) {
             return;
         }
         NSString *nsUri = [NSString stringWithUTF8String:uri];
         NSURL *url = nsUri != nil ? [NSURL URLWithString:nsUri] : nil;
         if (url != nil) {
-            [m->webview loadRequest:[NSURLRequest requestWithURL:url]];
+            [VASA_WK_WV(m) loadRequest:[NSURLRequest requestWithURL:url]];
         }
     }
 }
@@ -1159,12 +1303,12 @@ void vasa_wk_mbox_set_intercept_close(void *mbox, int32_t enabled) {
 void vasa_wk_mbox_set_title(void *mbox, const char *title) {
     @autoreleasepool {
         vasa_wk_mbox_t *m = (vasa_wk_mbox_t *)mbox;
-        if (m == NULL || m->window == nil || title == NULL || vasa_wk_mbox_closed(m)) {
+        if (m == NULL || m->window == NULL || title == NULL || vasa_wk_mbox_closed(m)) {
             return;
         }
         NSString *ns = [NSString stringWithUTF8String:title];
         if (ns != nil) {
-            [m->window setTitle:ns];
+            [VASA_WK_WIN(m) setTitle:ns];
         }
     }
 }
@@ -1172,48 +1316,54 @@ void vasa_wk_mbox_set_title(void *mbox, const char *title) {
 void vasa_wk_mbox_set_size(void *mbox, int32_t width, int32_t height) {
     @autoreleasepool {
         vasa_wk_mbox_t *m = (vasa_wk_mbox_t *)mbox;
-        if (m == NULL || m->window == nil || width <= 0 || height <= 0 || vasa_wk_mbox_closed(m)) {
+        if (m == NULL || m->window == NULL || width <= 0 || height <= 0 || vasa_wk_mbox_closed(m)) {
             return;
         }
-        [m->window setContentSize:NSMakeSize((CGFloat)width, (CGFloat)height)];
+        [VASA_WK_WIN(m) setContentSize:NSMakeSize((CGFloat)width, (CGFloat)height)];
     }
 }
 
 void vasa_wk_mbox_set_min_size(void *mbox, int32_t min_width, int32_t min_height) {
     @autoreleasepool {
         vasa_wk_mbox_t *m = (vasa_wk_mbox_t *)mbox;
-        if (m == NULL || m->window == nil || vasa_wk_mbox_closed(m)) {
+        if (m == NULL || m->window == NULL || vasa_wk_mbox_closed(m)) {
             return;
         }
         CGFloat w = min_width > 0 ? (CGFloat)min_width : 0.0;
         CGFloat h = min_height > 0 ? (CGFloat)min_height : 0.0;
-        [m->window setContentMinSize:NSMakeSize(w, h)];
+        [VASA_WK_WIN(m) setContentMinSize:NSMakeSize(w, h)];
     }
 }
 
 void vasa_wk_mbox_set_resizable(void *mbox, int32_t resizable) {
     @autoreleasepool {
         vasa_wk_mbox_t *m = (vasa_wk_mbox_t *)mbox;
-        if (m == NULL || m->window == nil || vasa_wk_mbox_closed(m)) {
+        if (m == NULL || m->window == NULL || vasa_wk_mbox_closed(m)) {
             return;
         }
-        NSWindowStyleMask mask = m->window.styleMask;
+        NSWindow *win = VASA_WK_WIN(m);
+        NSWindowStyleMask mask = win.styleMask;
         if (resizable) {
             mask |= NSWindowStyleMaskResizable;
         } else {
             mask &= ~NSWindowStyleMaskResizable;
         }
-        [m->window setStyleMask:mask];
+        [win setStyleMask:mask];
     }
 }
 
 void vasa_wk_mbox_set_decorations(void *mbox, int32_t decorations) {
     @autoreleasepool {
         vasa_wk_mbox_t *m = (vasa_wk_mbox_t *)mbox;
-        if (m == NULL || m->window == nil || vasa_wk_mbox_closed(m)) {
+        if (m == NULL || m->window == NULL || vasa_wk_mbox_closed(m)) {
             return;
         }
-        NSWindowStyleMask mask = m->window.styleMask;
+        NSWindow *win = VASA_WK_WIN(m);
+        NSWindowStyleMask mask = win.styleMask;
+        if ((mask & NSWindowStyleMaskFullScreen) != 0) {
+            return;
+        }
+        NSString *savedTitle = win.title;
         int is_resizable = (mask & NSWindowStyleMaskResizable) != 0;
         if (decorations) {
             mask = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable
@@ -1221,19 +1371,23 @@ void vasa_wk_mbox_set_decorations(void *mbox, int32_t decorations) {
         } else {
             mask = NSWindowStyleMaskBorderless | (is_resizable ? NSWindowStyleMaskResizable : 0);
         }
-        [m->window setStyleMask:mask];
+        [win setStyleMask:mask];
+        if (decorations && savedTitle != nil) {
+            [win setTitle:savedTitle];
+        }
     }
 }
 
 void vasa_wk_mbox_set_fullscreen(void *mbox, int32_t fullscreen) {
     @autoreleasepool {
         vasa_wk_mbox_t *m = (vasa_wk_mbox_t *)mbox;
-        if (m == NULL || m->window == nil || vasa_wk_mbox_closed(m)) {
+        if (m == NULL || m->window == NULL || vasa_wk_mbox_closed(m)) {
             return;
         }
-        BOOL cur = (m->window.styleMask & NSWindowStyleMaskFullScreen) != 0;
+        NSWindow *win = VASA_WK_WIN(m);
+        BOOL cur = (win.styleMask & NSWindowStyleMaskFullScreen) != 0;
         if ((fullscreen != 0) != cur) {
-            [m->window toggleFullScreen:nil];
+            [win toggleFullScreen:nil];
         }
     }
 }
@@ -1241,24 +1395,248 @@ void vasa_wk_mbox_set_fullscreen(void *mbox, int32_t fullscreen) {
 void vasa_wk_mbox_set_visible(void *mbox, int32_t visible) {
     @autoreleasepool {
         vasa_wk_mbox_t *m = (vasa_wk_mbox_t *)mbox;
-        if (m == NULL || m->window == nil || vasa_wk_mbox_closed(m)) {
+        if (m == NULL || m->window == NULL || vasa_wk_mbox_closed(m)) {
             return;
         }
         if (visible) {
-            [m->window makeKeyAndOrderFront:nil];
+            [VASA_WK_WIN(m) makeKeyAndOrderFront:nil];
         } else {
-            [m->window orderOut:nil];
+            [VASA_WK_WIN(m) orderOut:nil];
         }
     }
+}
+
+void vasa_wk_mbox_set_position(void *mbox, int32_t x, int32_t y) {
+    @autoreleasepool {
+        vasa_wk_mbox_t *m = (vasa_wk_mbox_t *)mbox;
+        if (m == NULL || m->window == NULL || vasa_wk_mbox_closed(m)) {
+            return;
+        }
+        CGFloat screen_h = vasa_wk_primary_screen_height();
+        CGFloat cocoa_y = (screen_h > 0.0) ? (screen_h - (CGFloat)y) : (CGFloat)y;
+        [VASA_WK_WIN(m) setFrameTopLeftPoint:NSMakePoint((CGFloat)x, cocoa_y)];
+    }
+}
+
+void vasa_wk_mbox_center(void *mbox) {
+    @autoreleasepool {
+        vasa_wk_mbox_t *m = (vasa_wk_mbox_t *)mbox;
+        if (m == NULL || m->window == NULL || vasa_wk_mbox_closed(m)) {
+            return;
+        }
+        [VASA_WK_WIN(m) center];
+    }
+}
+
+void vasa_wk_mbox_minimize(void *mbox) {
+    @autoreleasepool {
+        vasa_wk_mbox_t *m = (vasa_wk_mbox_t *)mbox;
+        if (m == NULL || m->window == NULL || vasa_wk_mbox_closed(m)) {
+            return;
+        }
+        [VASA_WK_WIN(m) miniaturize:nil];
+    }
+}
+
+void vasa_wk_mbox_maximize(void *mbox) {
+    @autoreleasepool {
+        vasa_wk_mbox_t *m = (vasa_wk_mbox_t *)mbox;
+        if (m == NULL || m->window == NULL || vasa_wk_mbox_closed(m)) {
+            return;
+        }
+        NSWindow *win = VASA_WK_WIN(m);
+        if (![win isZoomed]) {
+            [win zoom:nil];
+        }
+    }
+}
+
+void vasa_wk_mbox_unmaximize(void *mbox) {
+    @autoreleasepool {
+        vasa_wk_mbox_t *m = (vasa_wk_mbox_t *)mbox;
+        if (m == NULL || m->window == NULL || vasa_wk_mbox_closed(m)) {
+            return;
+        }
+        NSWindow *win = VASA_WK_WIN(m);
+        if ([win isZoomed]) {
+            [win zoom:nil];
+        }
+    }
+}
+
+void vasa_wk_mbox_set_always_on_top(void *mbox, int32_t always_on_top) {
+    @autoreleasepool {
+        vasa_wk_mbox_t *m = (vasa_wk_mbox_t *)mbox;
+        if (m == NULL || m->window == NULL || vasa_wk_mbox_closed(m)) {
+            return;
+        }
+        [VASA_WK_WIN(m) setLevel:(always_on_top != 0 ? NSFloatingWindowLevel : NSNormalWindowLevel)];
+    }
+}
+
+static char *vasa_wk_dup_malloc(const char *s) {
+    if (s == NULL) {
+        return NULL;
+    }
+    size_t len = strlen(s);
+    char *out = (char *)malloc(len + 1);
+    if (out == NULL) {
+        return NULL;
+    }
+    if (len > 0) {
+        memcpy(out, s, len);
+    }
+    out[len] = '\0';
+    return out;
+}
+
+void *vasa_wk_mbox_run_file_dialog(
+    void *mbox,
+    int32_t action,
+    const char *title,
+    const char *default_dir,
+    const char *default_name,
+    const char *filters_spec
+) {
+    @autoreleasepool {
+        if (action < 0 || action > 2) {
+            return NULL;
+        }
+        if (mbox != NULL) {
+            vasa_wk_mbox_t *m = (vasa_wk_mbox_t *)mbox;
+            if (m->window == NULL || vasa_wk_mbox_closed(m)) {
+                return NULL;
+            }
+        }
+        vasa_wk_ensure_nsapp();
+        NSSavePanel *panel = (action == 1) ? [NSSavePanel savePanel] : [NSOpenPanel openPanel];
+        if (panel == nil) {
+            return NULL;
+        }
+        if (action != 1) {
+            NSOpenPanel *op = (NSOpenPanel *)panel;
+            op.canChooseFiles = (action == 0);
+            op.canChooseDirectories = (action == 2);
+            op.allowsMultipleSelection = NO;
+            op.canCreateDirectories = (action == 2);
+        }
+        if (title != NULL && title[0] != '\0') {
+            NSString *ns_title = [NSString stringWithUTF8String:title];
+            if (ns_title != nil) {
+                panel.title = ns_title;
+            }
+        }
+        if (default_dir != NULL && default_dir[0] != '\0') {
+            NSString *ns_dir = [NSString stringWithUTF8String:default_dir];
+            if (ns_dir != nil) {
+                panel.directoryURL = [NSURL fileURLWithPath:ns_dir isDirectory:YES];
+            }
+        }
+        if (action == 1 && default_name != NULL && default_name[0] != '\0') {
+            NSString *ns_name = [NSString stringWithUTF8String:default_name];
+            if (ns_name != nil) {
+                panel.nameFieldStringValue = ns_name;
+            }
+        }
+        if (action != 2 && filters_spec != NULL && filters_spec[0] != '\0') {
+            NSMutableArray<NSString *> *exts = [NSMutableArray array];
+            NSString *spec = [NSString stringWithUTF8String:filters_spec];
+            if (spec != nil) {
+                for (NSString *line in [spec componentsSeparatedByString:@"\n"]) {
+                    NSRange tab = [line rangeOfString:@"\t"];
+                    if (tab.location == NSNotFound) {
+                        continue;
+                    }
+                    NSString *csv = [line substringFromIndex:(tab.location + 1)];
+                    for (NSString *ext in [csv componentsSeparatedByString:@","]) {
+                        if (ext.length > 0 && ![exts containsObject:ext]) {
+                            [exts addObject:ext];
+                        }
+                    }
+                }
+            }
+            if (exts.count > 0) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+                [panel setAllowedFileTypes:exts];
+#pragma clang diagnostic pop
+            }
+        }
+        if ([panel runModal] == NSModalResponseOK) {
+            NSURL *url = panel.URL;
+            if (url != nil && url.path != nil) {
+                return vasa_wk_dup_malloc([url.path UTF8String]);
+            }
+        }
+        return NULL;
+    }
+}
+
+void *vasa_wk_clipboard_read(void) {
+    @autoreleasepool {
+        vasa_wk_ensure_nsapp();
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        if (pb == nil) {
+            return NULL;
+        }
+        NSString *s = [pb stringForType:NSPasteboardTypeString];
+        if (s == nil) {
+            return NULL;
+        }
+        return vasa_wk_dup_malloc([s UTF8String]);
+    }
+}
+
+int32_t vasa_wk_clipboard_write(const char *text) {
+    @autoreleasepool {
+        if (text == NULL) {
+            return 0;
+        }
+        vasa_wk_ensure_nsapp();
+        NSString *ns = [NSString stringWithUTF8String:text];
+        if (ns == nil) {
+            return 0;
+        }
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        if (pb == nil) {
+            return 0;
+        }
+        [pb clearContents];
+        return [pb setString:ns forType:NSPasteboardTypeString] ? 1 : 0;
+    }
+}
+
+int32_t vasa_wk_owned_str_len(const void *ptr) {
+    if (ptr == NULL) {
+        return -1;
+    }
+    size_t len = strlen((const char *)ptr);
+    return len > (size_t)INT32_MAX ? INT32_MAX : (int32_t)len;
+}
+
+int32_t vasa_wk_owned_str_copy(const void *ptr, uint8_t *out, uint64_t cap) {
+    if (ptr == NULL || out == NULL) {
+        return -1;
+    }
+    size_t len = strlen((const char *)ptr);
+    size_t n = len < (size_t)cap ? len : (size_t)cap;
+    if (n > 0) {
+        memcpy(out, ptr, n);
+    }
+    return n > (size_t)INT32_MAX ? INT32_MAX : (int32_t)n;
+}
+
+void vasa_wk_owned_str_free(void *ptr) {
+    free(ptr);
 }
 
 void vasa_wk_mbox_focus(void *mbox) {
     @autoreleasepool {
         vasa_wk_mbox_t *m = (vasa_wk_mbox_t *)mbox;
-        if (m == NULL || m->window == nil || vasa_wk_mbox_closed(m)) {
+        if (m == NULL || m->window == NULL || vasa_wk_mbox_closed(m)) {
             return;
         }
-        [m->window makeKeyAndOrderFront:nil];
+        [VASA_WK_WIN(m) makeKeyAndOrderFront:nil];
         [NSApp activateIgnoringOtherApps:YES];
     }
 }
@@ -1266,10 +1644,10 @@ void vasa_wk_mbox_focus(void *mbox) {
 int32_t vasa_wk_mbox_get_size(const void *mbox, int32_t *out_w, int32_t *out_h) {
     @autoreleasepool {
         const vasa_wk_mbox_t *m = (const vasa_wk_mbox_t *)mbox;
-        if (m == NULL || m->window == nil || out_w == NULL || out_h == NULL || vasa_wk_mbox_closed(mbox)) {
+        if (m == NULL || m->window == NULL || out_w == NULL || out_h == NULL || vasa_wk_mbox_closed(mbox)) {
             return 0;
         }
-        NSSize sz = m->window.contentView.bounds.size;
+        NSSize sz = VASA_WK_WIN(m).contentView.bounds.size;
         *out_w = (int32_t)(sz.width + 0.5);
         *out_h = (int32_t)(sz.height + 0.5);
         return 1;
@@ -1283,7 +1661,7 @@ int32_t vasa_wk_mbox_set_init_script(
 ) {
     @autoreleasepool {
         vasa_wk_mbox_t *m = (vasa_wk_mbox_t *)mbox;
-        if (m == NULL || m->ucm == nil || script == NULL || vasa_wk_mbox_closed(m)) {
+        if (m == NULL || m->ucm == NULL || script == NULL || vasa_wk_mbox_closed(m)) {
             return 0;
         }
         char **allow_vec = NULL;
@@ -1345,12 +1723,12 @@ int32_t vasa_wk_mbox_set_init_script(
         if (nsScript == nil) {
             return 0;
         }
-        [m->ucm removeAllUserScripts];
+        [VASA_WK_UCM(m) removeAllUserScripts];
         WKUserScript *userScript = [[WKUserScript alloc]
             initWithSource:nsScript
              injectionTime:WKUserScriptInjectionTimeAtDocumentStart
           forMainFrameOnly:YES];
-        [m->ucm addUserScript:userScript];
+        [VASA_WK_UCM(m) addUserScript:userScript];
         return 1;
     }
 }
@@ -1429,12 +1807,13 @@ void vasa_wk_mbox_resolve_nav(void *mbox, int32_t decision_code) {
                 [[NSWorkspace sharedWorkspace] openURL:url];
             }
         }
-        if (nv->decision_handler != nil) {
+        vasa_wk_nav_handler_t handler = (vasa_wk_nav_handler_t)CFBridgingRelease(nv->decision_handler);
+        nv->decision_handler = NULL;
+        if (handler != nil) {
             WKNavigationActionPolicy p = (decision_code == 0)
                 ? WKNavigationActionPolicyAllow
                 : WKNavigationActionPolicyCancel;
-            nv->decision_handler(p);
-            nv->decision_handler = nil;
+            handler(p);
         }
         free(nv->uri);
         free(nv);
@@ -1464,7 +1843,7 @@ int32_t vasa_wk_mbox_live(const void *mbox) {
     if (m == NULL || vasa_wk_mbox_closed(mbox)) {
         return 0;
     }
-    return m->webview != nil ? 1 : 0;
+    return m->webview != NULL ? 1 : 0;
 }
 
 int32_t vasa_wk_mbox_current_uri_len(const void *mbox) {
@@ -1473,8 +1852,9 @@ int32_t vasa_wk_mbox_current_uri_len(const void *mbox) {
         return 0;
     }
     @autoreleasepool {
-        if (m->webview != nil && m->webview.URL != nil) {
-            const char *u = m->webview.URL.absoluteString.UTF8String;
+        WKWebView *wv = VASA_WK_WV(m);
+        if (wv != nil && wv.URL != nil) {
+            const char *u = wv.URL.absoluteString.UTF8String;
             if (u != NULL) {
                 return (int32_t)strlen(u);
             }
@@ -1493,8 +1873,9 @@ int32_t vasa_wk_mbox_copy_current_uri(const void *mbox, uint8_t *out, uint64_t c
     }
     @autoreleasepool {
         const char *u = NULL;
-        if (m->webview != nil && m->webview.URL != nil) {
-            u = m->webview.URL.absoluteString.UTF8String;
+        WKWebView *wv = VASA_WK_WV(m);
+        if (wv != nil && wv.URL != nil) {
+            u = wv.URL.absoluteString.UTF8String;
         }
         if (u != NULL) {
             size_t n = strlen(u);
@@ -1655,7 +2036,9 @@ void vasa_wk_mbox_reply_uri(
         if (u == NULL) {
             return;
         }
-        if (u->task != nil && !u->stopped) {
+        id<WKURLSchemeTask> task = (id<WKURLSchemeTask>)CFBridgingRelease(u->task);
+        u->task = NULL;
+        if (task != nil && !u->stopped) {
             NSString *nsUri = u->uri != NULL ? [NSString stringWithUTF8String:u->uri] : @"vasa://localhost/";
             NSURL *url = (nsUri != nil ? [NSURL URLWithString:nsUri] : nil) ?: [NSURL URLWithString:@"vasa://localhost/"];
             NSString *nsMime = (mime != NULL && mime[0] != '\0')
@@ -1676,11 +2059,10 @@ void vasa_wk_mbox_reply_uri(
                                                                   statusCode:(NSInteger)status
                                                                  HTTPVersion:@"HTTP/1.1"
                                                                 headerFields:headers];
-            [u->task didReceiveResponse:resp];
-            [u->task didReceiveData:data];
-            [u->task didFinish];
+            [task didReceiveResponse:resp];
+            [task didReceiveData:data];
+            [task didFinish];
         }
-        u->task = nil;
         free(u->uri);
         free(u);
     }
@@ -1704,16 +2086,17 @@ void vasa_wk_mbox_reject_uri(void *mbox, const char *message) {
         if (u == NULL) {
             return;
         }
-        if (u->task != nil && !u->stopped) {
+        id<WKURLSchemeTask> task = (id<WKURLSchemeTask>)CFBridgingRelease(u->task);
+        u->task = NULL;
+        if (task != nil && !u->stopped) {
             NSString *msg = (message != NULL && message[0] != '\0')
                 ? [NSString stringWithUTF8String:message]
                 : @"vasa URI request rejected";
             NSError *err = [NSError errorWithDomain:@"vasa.wkwebview"
                                                code:NSURLErrorBadURL
                                            userInfo:@{NSLocalizedDescriptionKey: msg ?: @"rejected"}];
-            [u->task didFailWithError:err];
+            [task didFailWithError:err];
         }
-        u->task = nil;
         free(u->uri);
         free(u);
     }
@@ -1722,7 +2105,7 @@ void vasa_wk_mbox_reject_uri(void *mbox, const char *message) {
 void vasa_wk_mbox_eval_js(void *mbox, const char *script, uint64_t len) {
     @autoreleasepool {
         vasa_wk_mbox_t *m = (vasa_wk_mbox_t *)mbox;
-        if (m == NULL || m->webview == nil || script == NULL || len == 0 || len > (uint64_t)INT32_MAX || vasa_wk_mbox_closed(m)) {
+        if (m == NULL || m->webview == NULL || script == NULL || len == 0 || len > (uint64_t)INT32_MAX || vasa_wk_mbox_closed(m)) {
             return;
         }
         size_t actual_len = vasa_wk_bounded_strlen(script, len);
@@ -1731,7 +2114,7 @@ void vasa_wk_mbox_eval_js(void *mbox, const char *script, uint64_t len) {
         }
         NSString *ns = [[NSString alloc] initWithBytes:script length:(NSUInteger)actual_len encoding:NSUTF8StringEncoding];
         if (ns != nil) {
-            [m->webview evaluateJavaScript:ns completionHandler:nil];
+            [VASA_WK_WV(m) evaluateJavaScript:ns completionHandler:nil];
         }
     }
 }
@@ -1802,6 +2185,7 @@ void *vasa_wk_loop_new(void) {
         free(lp);
         return NULL;
     }
+    atomic_init(&lp->ref_count, 1);
     lp->next_id = 1;
     return lp;
 }
@@ -1813,22 +2197,31 @@ void vasa_wk_loop_free(void *loop) {
     }
     atomic_store_explicit(&lp->freed, 1, memory_order_release);
     pthread_mutex_lock(&lp->lock);
-    for (size_t i = 0; i < lp->slot_count; i++) {
-        if (lp->slots[i].mbox != NULL) {
-            lp->slots[i].mbox->loop = NULL;
-            lp->slots[i].mbox->loop_window_id = 0;
-            vasa_wk_mbox_release_ref(lp->slots[i].mbox);
-        }
-    }
-    free(lp->slots);
+    vasa_wk_loop_slot_t *old_slots = lp->slots;
+    size_t old_count = lp->slot_count;
+    lp->slots = NULL;
+    lp->slot_count = 0;
+    lp->slot_cap = 0;
     while (lp->evt_head != NULL) {
         vasa_wk_loop_evt_t *ev = lp->evt_head;
         lp->evt_head = ev->next;
         free(ev);
     }
+    lp->evt_tail = NULL;
     pthread_mutex_unlock(&lp->lock);
-    pthread_mutex_destroy(&lp->lock);
-    free(lp);
+
+    for (size_t i = 0; i < old_count; i++) {
+        vasa_wk_mbox_t *sm = old_slots[i].mbox;
+        if (sm != NULL) {
+            sm->loop = NULL;
+            sm->loop_window_id = 0;
+            vasa_wk_shutdown_widgets(sm);
+            vasa_wk_mbox_release_ref(sm);
+            vasa_wk_loop_release(lp);
+        }
+    }
+    free(old_slots);
+    vasa_wk_loop_release(lp);
 }
 
 uint64_t vasa_wk_loop_attach(void *loop, void *mbox) {
@@ -1855,6 +2248,7 @@ uint64_t vasa_wk_loop_attach(void *loop, void *mbox) {
         lp->next_id = 1;
     }
     vasa_wk_mbox_retain(m);
+    vasa_wk_loop_retain(lp);
     m->loop = lp;
     m->loop_window_id = wid;
     lp->slots[lp->slot_count].id = wid;
@@ -1941,7 +2335,9 @@ int32_t vasa_wk_loop_close_window(void *loop, uint64_t window_id) {
     if (m == NULL) {
         return 0;
     }
+    vasa_wk_shutdown_widgets(m);
     vasa_wk_mbox_release_ref(m);
+    vasa_wk_loop_release(lp);
     vasa_wk_wake_event_loop();
     return 1;
 }
@@ -1971,6 +2367,7 @@ int32_t vasa_wk_loop_discard_window(void *loop, uint64_t window_id) {
         return 0;
     }
     vasa_wk_mbox_release_ref(m);
+    vasa_wk_loop_release(lp);
     return 1;
 }
 

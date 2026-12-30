@@ -102,7 +102,10 @@ pub struct WindowId {
 @derive(Copy, Eq, Show)
 pub enum WindowEvent {
     Resized { width: i32, height: i32 }
+    Moved { x: i32, y: i32 }
     Focused(bool)
+    Minimized(bool)
+    ScaleFactorChanged { scale_factor: f64 }
     CloseRequested
     Destroyed
 }

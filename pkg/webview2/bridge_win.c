@@ -1,10 +1,19 @@
 #include "bridge_win.h"
 
 #include <windows.h>
+#include <commdlg.h>
 #include <objbase.h>
 #include <shellapi.h>
+#include <shlobj.h>
 #include <shlwapi.h>
 #include <wincrypt.h>
+
+#ifndef WM_DPICHANGED
+#define WM_DPICHANGED 0x02E0
+#endif
+#ifndef BIF_NEWDIALOGSTYLE
+#define BIF_NEWDIALOGSTYLE 0x0040
+#endif
 
 #include <ctype.h>
 #include <limits.h>
@@ -21,7 +30,10 @@ enum {
     VASA_EVT_RESIZED = 4,
     VASA_EVT_FOCUSED = 5,
     VASA_EVT_CLOSE_REQUESTED = 6,
-    VASA_EVT_DESTROYED = 7
+    VASA_EVT_DESTROYED = 7,
+    VASA_EVT_MOVED = 8,
+    VASA_EVT_MINIMIZED = 9,
+    VASA_EVT_SCALE_CHANGED = 10
 };
 
 typedef int64_t EventRegistrationToken;
@@ -367,6 +379,11 @@ struct vasa_wv2_mbox {
     int32_t last_width;
     int32_t last_height;
     int32_t last_focused;
+    int32_t last_x;
+    int32_t last_y;
+    int32_t has_last_pos;
+    int32_t last_minimized;
+    int32_t last_scale_milli;
     int32_t intercept_nav;
     int32_t intercept_close;
     WINDOWPLACEMENT saved_placement;
@@ -389,6 +406,7 @@ struct vasa_wv2_loop {
     vasa_wv2_loop_evt_t *evt_head;
     vasa_wv2_loop_evt_t *evt_tail;
     uint64_t next_id;
+    atomic_int ref_count;
     atomic_int freed;
 };
 
@@ -745,11 +763,27 @@ static int vasa_wv2_is_safe_external_utf8(const char *uri) {
     return 0;
 }
 
+static void vasa_wv2_loop_retain(vasa_wv2_loop_t *lp) {
+    if (lp != NULL) {
+        atomic_fetch_add_explicit(&lp->ref_count, 1, memory_order_relaxed);
+    }
+}
+
+static void vasa_wv2_loop_release(vasa_wv2_loop_t *lp) {
+    if (lp != NULL && atomic_fetch_sub_explicit(&lp->ref_count, 1, memory_order_acq_rel) == 1) {
+        DeleteCriticalSection(&lp->lock);
+        free(lp);
+    }
+}
+
 static void vasa_wv2_loop_push_evt(vasa_wv2_mbox_t *m, int32_t kind, int32_t arg0, int32_t arg1) {
     if (m == NULL || m->loop == NULL || m->loop_window_id == 0) {
         return;
     }
     vasa_wv2_loop_t *lp = m->loop;
+    if (atomic_load_explicit(&lp->freed, memory_order_acquire)) {
+        return;
+    }
     vasa_wv2_loop_evt_t *ev = (vasa_wv2_loop_evt_t *)calloc(1, sizeof(vasa_wv2_loop_evt_t));
     if (ev == NULL) {
         return;
@@ -1409,8 +1443,33 @@ static LRESULT CALLBACK vasa_wv2_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)cs->lpCreateParams);
             return TRUE;
         }
+        case WM_MOVE:
+            if (m != NULL && !atomic_load_explicit(&m->closed, memory_order_acquire)) {
+                if (m->controller != NULL) {
+                    m->controller->lpVtbl->NotifyParentWindowPositionChanged(m->controller);
+                }
+                if (!IsIconic(hwnd)) {
+                    RECT wr;
+                    if (GetWindowRect(hwnd, &wr)) {
+                        int32_t x = (int32_t)wr.left;
+                        int32_t y = (int32_t)wr.top;
+                        if (!m->has_last_pos || x != m->last_x || y != m->last_y) {
+                            m->has_last_pos = 1;
+                            m->last_x = x;
+                            m->last_y = y;
+                            vasa_wv2_loop_push_evt(m, VASA_EVT_MOVED, x, y);
+                        }
+                    }
+                }
+            }
+            return 0;
         case WM_SIZE:
             if (m != NULL && !atomic_load_explicit(&m->closed, memory_order_acquire)) {
+                int32_t minimized = (wp == SIZE_MINIMIZED) ? 1 : 0;
+                if (minimized != m->last_minimized) {
+                    m->last_minimized = minimized;
+                    vasa_wv2_loop_push_evt(m, VASA_EVT_MINIMIZED, minimized, 0);
+                }
                 RECT rc;
                 GetClientRect(hwnd, &rc);
                 if (m->controller != NULL) {
@@ -1422,6 +1481,30 @@ static LRESULT CALLBACK vasa_wv2_wndproc(HWND hwnd, UINT msg, WPARAM wp, LPARAM 
                     m->last_width = w;
                     m->last_height = h;
                     vasa_wv2_loop_push_evt(m, VASA_EVT_RESIZED, w, h);
+                }
+            }
+            return 0;
+        case WM_DPICHANGED:
+            if (m != NULL && !atomic_load_explicit(&m->closed, memory_order_acquire)) {
+                UINT dpi = HIWORD(wp);
+                if (dpi > 0) {
+                    int32_t milli = (int32_t)(((int64_t)dpi * 1000 + 48) / 96);
+                    if (milli > 0 && milli != m->last_scale_milli) {
+                        m->last_scale_milli = milli;
+                        vasa_wv2_loop_push_evt(m, VASA_EVT_SCALE_CHANGED, milli, 0);
+                    }
+                }
+                const RECT *suggested = (const RECT *)lp;
+                if (suggested != NULL) {
+                    SetWindowPos(
+                        hwnd,
+                        NULL,
+                        suggested->left,
+                        suggested->top,
+                        suggested->right - suggested->left,
+                        suggested->bottom - suggested->top,
+                        SWP_NOZORDER | SWP_NOACTIVATE
+                    );
                 }
             }
             return 0;
@@ -1544,7 +1627,7 @@ void *vasa_wv2_window_open(
     m->visible = visible ? 1 : 0;
     m->resizable = resizable ? 1 : 0;
     m->decorations = decorations ? 1 : 0;
-    m->fullscreen = fullscreen ? 1 : 0;
+    m->fullscreen = 0;
     m->min_width = min_width;
     m->min_height = min_height;
     m->last_width = width;
@@ -1577,6 +1660,17 @@ void *vasa_wv2_window_open(
         return NULL;
     }
     m->hwnd = hwnd;
+    typedef UINT (WINAPI *pfn_GetDpiForWindow)(HWND);
+    pfn_GetDpiForWindow get_dpi = (pfn_GetDpiForWindow)(void *)GetProcAddress(
+        GetModuleHandleW(L"user32.dll"),
+        "GetDpiForWindow"
+    );
+    if (get_dpi != NULL) {
+        UINT dpi = get_dpi(hwnd);
+        m->last_scale_milli = dpi > 0 ? (int32_t)(((int64_t)dpi * 1000 + 48) / 96) : 1000;
+    } else {
+        m->last_scale_milli = 1000;
+    }
 
     m->sink_env = vasa_wv2_alloc_sink(&g_vtbl_env, m, &VASA_IID_ENV_COMPLETED, 0);
     if (m->sink_env == NULL || FAILED(create_env(NULL, NULL, NULL, m->sink_env))) {
@@ -1627,6 +1721,7 @@ static void vasa_wv2_loop_remove_and_notify_close(vasa_wv2_mbox_t *m) {
         return;
     }
     int push_destroyed = 0;
+    int release_loop_ref = 0;
     EnterCriticalSection(&lp->lock);
     for (size_t i = 0; i < lp->slot_count; i++) {
         if (lp->slots[i].id == wid) {
@@ -1637,6 +1732,7 @@ static void vasa_wv2_loop_remove_and_notify_close(vasa_wv2_mbox_t *m) {
                 slot_mbox->loop = NULL;
                 slot_mbox->loop_window_id = 0;
             }
+            release_loop_ref = 1;
             if (!atomic_load_explicit(&lp->freed, memory_order_acquire)) {
                 push_destroyed = 1;
             }
@@ -1660,6 +1756,23 @@ static void vasa_wv2_loop_remove_and_notify_close(vasa_wv2_mbox_t *m) {
         }
     }
     LeaveCriticalSection(&lp->lock);
+    if (release_loop_ref) {
+        vasa_wv2_loop_release(lp);
+    }
+}
+
+static void vasa_wv2_shutdown_widgets(vasa_wv2_mbox_t *m) {
+    if (m == NULL) {
+        return;
+    }
+    atomic_store_explicit(&m->closed, 1, memory_order_release);
+    if (m->controller != NULL) {
+        m->controller->lpVtbl->Close(m->controller);
+    }
+    if (m->hwnd != NULL) {
+        DestroyWindow(m->hwnd);
+        m->hwnd = NULL;
+    }
 }
 
 static void vasa_wv2_dispose_released(vasa_wv2_mbox_t *m) {
@@ -1668,13 +1781,7 @@ static void vasa_wv2_dispose_released(vasa_wv2_mbox_t *m) {
     }
     atomic_store_explicit(&m->closed, 1, memory_order_release);
     vasa_wv2_loop_remove_and_notify_close(m);
-    if (m->controller != NULL) {
-        m->controller->lpVtbl->Close(m->controller);
-    }
-    if (m->hwnd != NULL) {
-        DestroyWindow(m->hwnd);
-        m->hwnd = NULL;
-    }
+    vasa_wv2_shutdown_widgets(m);
     vasa_wv2_mbox_release_ref(m);
 }
 
@@ -1717,6 +1824,11 @@ uint64_t vasa_wv2_handle_register(void *mbox) {
         return 0;
     }
     EnterCriticalSection(&g_wv2_handle_lock);
+    if (atomic_load_explicit(&m->closed, memory_order_acquire)
+        || atomic_load_explicit(&m->released, memory_order_acquire)) {
+        LeaveCriticalSection(&g_wv2_handle_lock);
+        return 0;
+    }
     if (m->handle_id != 0) {
         uint64_t existing = m->handle_id;
         LeaveCriticalSection(&g_wv2_handle_lock);
@@ -1734,7 +1846,10 @@ uint64_t vasa_wv2_handle_register(void *mbox) {
         g_wv2_handle_cap = next_cap;
     }
     uint64_t hid = g_wv2_next_handle_id++;
-    if (g_wv2_next_handle_id == 0) {
+    if (hid == 0 || hid == UINT64_MAX) {
+        hid = 1;
+        g_wv2_next_handle_id = 2;
+    } else if (g_wv2_next_handle_id == 0 || g_wv2_next_handle_id == UINT64_MAX) {
         g_wv2_next_handle_id = 1;
     }
     m->handle_id = hid;
@@ -1938,6 +2053,366 @@ void vasa_wv2_mbox_set_visible(void *mbox, int32_t visible) {
     if (m->controller != NULL) {
         m->controller->lpVtbl->put_IsVisible(m->controller, visible ? TRUE : FALSE);
     }
+}
+
+void vasa_wv2_mbox_set_position(void *mbox, int32_t x, int32_t y) {
+    vasa_wv2_mbox_t *m = (vasa_wv2_mbox_t *)mbox;
+    if (m == NULL || m->hwnd == NULL || vasa_wv2_mbox_closed(m)) {
+        return;
+    }
+    SetWindowPos(m->hwnd, NULL, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+void vasa_wv2_mbox_center(void *mbox) {
+    vasa_wv2_mbox_t *m = (vasa_wv2_mbox_t *)mbox;
+    if (m == NULL || m->hwnd == NULL || vasa_wv2_mbox_closed(m)) {
+        return;
+    }
+    HMONITOR mon = MonitorFromWindow(m->hwnd, MONITOR_DEFAULTTONEAREST);
+    MONITORINFO mi;
+    mi.cbSize = sizeof(mi);
+    RECT wr;
+    if (mon != NULL && GetMonitorInfoW(mon, &mi) && GetWindowRect(m->hwnd, &wr)) {
+        int32_t w = (int32_t)(wr.right - wr.left);
+        int32_t h = (int32_t)(wr.bottom - wr.top);
+        int32_t mw = (int32_t)(mi.rcWork.right - mi.rcWork.left);
+        int32_t mh = (int32_t)(mi.rcWork.bottom - mi.rcWork.top);
+        int32_t cx = (int32_t)mi.rcWork.left + (mw > w ? (mw - w) / 2 : 0);
+        int32_t cy = (int32_t)mi.rcWork.top + (mh > h ? (mh - h) / 2 : 0);
+        SetWindowPos(m->hwnd, NULL, cx, cy, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+}
+
+void vasa_wv2_mbox_minimize(void *mbox) {
+    vasa_wv2_mbox_t *m = (vasa_wv2_mbox_t *)mbox;
+    if (m == NULL || m->hwnd == NULL || vasa_wv2_mbox_closed(m)) {
+        return;
+    }
+    ShowWindow(m->hwnd, SW_MINIMIZE);
+}
+
+void vasa_wv2_mbox_maximize(void *mbox) {
+    vasa_wv2_mbox_t *m = (vasa_wv2_mbox_t *)mbox;
+    if (m == NULL || m->hwnd == NULL || vasa_wv2_mbox_closed(m)) {
+        return;
+    }
+    ShowWindow(m->hwnd, SW_MAXIMIZE);
+}
+
+void vasa_wv2_mbox_unmaximize(void *mbox) {
+    vasa_wv2_mbox_t *m = (vasa_wv2_mbox_t *)mbox;
+    if (m == NULL || m->hwnd == NULL || vasa_wv2_mbox_closed(m)) {
+        return;
+    }
+    ShowWindow(m->hwnd, SW_RESTORE);
+}
+
+void vasa_wv2_mbox_set_always_on_top(void *mbox, int32_t always_on_top) {
+    vasa_wv2_mbox_t *m = (vasa_wv2_mbox_t *)mbox;
+    if (m == NULL || m->hwnd == NULL || vasa_wv2_mbox_closed(m)) {
+        return;
+    }
+    SetWindowPos(
+        m->hwnd,
+        always_on_top ? HWND_TOPMOST : HWND_NOTOPMOST,
+        0,
+        0,
+        0,
+        0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
+    );
+}
+
+static int CALLBACK vasa_wv2_browse_cb(HWND hwnd, UINT msg, LPARAM lp, LPARAM data) {
+    (void)lp;
+    if (msg == BFFM_INITIALIZED && data != 0) {
+        SendMessageW(hwnd, BFFM_SETSELECTIONW, TRUE, data);
+    }
+    return 0;
+}
+
+static int vasa_wv2_append_wide(wchar_t **buf, size_t *len, size_t *cap, const wchar_t *src, size_t n) {
+    if (n > (size_t)(SIZE_MAX / sizeof(wchar_t)) - *len - 2) {
+        return 0;
+    }
+    size_t needed = *len + n + 2;
+    if (needed > *cap) {
+        size_t next = *cap == 0 ? 128 : *cap * 2;
+        while (next < needed) {
+            if (next > SIZE_MAX / 2) {
+                next = needed;
+                break;
+            }
+            next *= 2;
+        }
+        wchar_t *grown = (wchar_t *)realloc(*buf, next * sizeof(wchar_t));
+        if (grown == NULL) {
+            return 0;
+        }
+        *buf = grown;
+        *cap = next;
+    }
+    if (n > 0) {
+        memcpy(*buf + *len, src, n * sizeof(wchar_t));
+        *len += n;
+    }
+    return 1;
+}
+
+static wchar_t *vasa_wv2_build_filter_str(const char *filters_spec) {
+    if (filters_spec == NULL || filters_spec[0] == '\0') {
+        return NULL;
+    }
+    wchar_t *buf = NULL;
+    size_t len = 0;
+    size_t cap = 0;
+    const char *cur = filters_spec;
+    while (*cur != '\0') {
+        const char *nl = strchr(cur, '\n');
+        size_t line_len = nl != NULL ? (size_t)(nl - cur) : strlen(cur);
+        if (line_len > 0) {
+            const char *tab = (const char *)memchr(cur, '\t', line_len);
+            if (tab != NULL) {
+                size_t name_len = (size_t)(tab - cur);
+                const char *exts = tab + 1;
+                size_t exts_len = line_len - name_len - 1;
+                if (exts_len > (SIZE_MAX - 4) / 3) {
+                    free(buf);
+                    return NULL;
+                }
+                char *name_u8 = (char *)malloc(name_len + 1);
+                char *pat_u8 = (char *)malloc(exts_len * 3 + 4);
+                int append_failed = 0;
+                if (name_u8 != NULL && pat_u8 != NULL) {
+                    memcpy(name_u8, cur, name_len);
+                    name_u8[name_len] = '\0';
+                    size_t ppos = 0;
+                    size_t epos = 0;
+                    while (epos < exts_len) {
+                        size_t next = epos;
+                        while (next < exts_len && exts[next] != ',') {
+                            next++;
+                        }
+                        size_t elen = next - epos;
+                        if (elen > 0) {
+                            if (ppos > 0) {
+                                pat_u8[ppos++] = ';';
+                            }
+                            pat_u8[ppos++] = '*';
+                            pat_u8[ppos++] = '.';
+                            memcpy(pat_u8 + ppos, exts + epos, elen);
+                            ppos += elen;
+                        }
+                        epos = next + 1;
+                    }
+                    pat_u8[ppos] = '\0';
+                    wchar_t *wname = vasa_wv2_utf8_to_wide(name_u8);
+                    wchar_t *wpat = vasa_wv2_utf8_to_wide(pat_u8);
+                    if (wname != NULL && wpat != NULL && wpat[0] != L'\0') {
+                        wchar_t nul = L'\0';
+                        if (!vasa_wv2_append_wide(&buf, &len, &cap, wname, wcslen(wname))
+                            || !vasa_wv2_append_wide(&buf, &len, &cap, &nul, 1)
+                            || !vasa_wv2_append_wide(&buf, &len, &cap, wpat, wcslen(wpat))
+                            || !vasa_wv2_append_wide(&buf, &len, &cap, &nul, 1)) {
+                            append_failed = 1;
+                        }
+                    }
+                    free(wname);
+                    free(wpat);
+                }
+                free(name_u8);
+                free(pat_u8);
+                if (append_failed) {
+                    free(buf);
+                    return NULL;
+                }
+            }
+        }
+        if (nl == NULL) {
+            break;
+        }
+        cur = nl + 1;
+    }
+    if (buf != NULL && len > 0) {
+        buf[len++] = L'\0';
+    } else {
+        free(buf);
+        buf = NULL;
+    }
+    return buf;
+}
+
+void *vasa_wv2_mbox_run_file_dialog(
+    void *mbox,
+    int32_t action,
+    const char *title,
+    const char *default_dir,
+    const char *default_name,
+    const char *filters_spec
+) {
+    if (action < 0 || action > 2) {
+        return NULL;
+    }
+    HWND owner = NULL;
+    if (mbox != NULL) {
+        vasa_wv2_mbox_t *m = (vasa_wv2_mbox_t *)mbox;
+        if (m->hwnd == NULL || vasa_wv2_mbox_closed(m)) {
+            return NULL;
+        }
+        owner = m->hwnd;
+    }
+    wchar_t *wtitle = (title != NULL && title[0] != '\0') ? vasa_wv2_utf8_to_wide(title) : NULL;
+    wchar_t *wdir = (default_dir != NULL && default_dir[0] != '\0') ? vasa_wv2_utf8_to_wide(default_dir) : NULL;
+    char *result = NULL;
+
+    if (action == 2) {
+        BROWSEINFOW bi = {0};
+        bi.hwndOwner = owner;
+        bi.lpszTitle = wtitle;
+        bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+        if (wdir != NULL) {
+            bi.lpfn = vasa_wv2_browse_cb;
+            bi.lParam = (LPARAM)wdir;
+        }
+        LPITEMIDLIST pidl = SHBrowseForFolderW(&bi);
+        if (pidl != NULL) {
+            wchar_t path[MAX_PATH];
+            if (SHGetPathFromIDListW(pidl, path)) {
+                result = vasa_wv2_wide_to_utf8(path);
+            }
+            CoTaskMemFree(pidl);
+        }
+        free(wtitle);
+        free(wdir);
+        return result;
+    }
+
+    wchar_t *file_buf = (wchar_t *)calloc(32768, sizeof(wchar_t));
+    if (file_buf == NULL) {
+        free(wtitle);
+        free(wdir);
+        return NULL;
+    }
+    if (action == 1 && default_name != NULL && default_name[0] != '\0') {
+        wchar_t *wname = vasa_wv2_utf8_to_wide(default_name);
+        if (wname != NULL) {
+            size_t copy_n = wcslen(wname);
+            if (copy_n >= 32768) {
+                copy_n = 32767;
+            }
+            memcpy(file_buf, wname, copy_n * sizeof(wchar_t));
+            file_buf[copy_n] = L'\0';
+            free(wname);
+        }
+    }
+    wchar_t *wfilter = vasa_wv2_build_filter_str(filters_spec);
+    OPENFILENAMEW ofn = {0};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = owner;
+    ofn.lpstrFile = file_buf;
+    ofn.nMaxFile = 32768;
+    ofn.lpstrFilter = wfilter;
+    ofn.nFilterIndex = wfilter != NULL ? 1 : 0;
+    ofn.lpstrTitle = wtitle;
+    ofn.lpstrInitialDir = wdir;
+    ofn.Flags = OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR
+        | (action == 0 ? OFN_FILEMUSTEXIST : OFN_OVERWRITEPROMPT);
+    BOOL ok = (action == 0) ? GetOpenFileNameW(&ofn) : GetSaveFileNameW(&ofn);
+    if (ok) {
+        result = vasa_wv2_wide_to_utf8(file_buf);
+    }
+    free(wfilter);
+    free(file_buf);
+    free(wtitle);
+    free(wdir);
+    return result;
+}
+
+void *vasa_wv2_clipboard_read(void) {
+    if (!OpenClipboard(NULL)) {
+        return NULL;
+    }
+    char *out = NULL;
+    HANDLE h = GetClipboardData(CF_UNICODETEXT);
+    if (h != NULL) {
+        LPCWSTR ws = (LPCWSTR)GlobalLock(h);
+        if (ws != NULL) {
+            out = vasa_wv2_wide_to_utf8(ws);
+            GlobalUnlock(h);
+        }
+    }
+    CloseClipboard();
+    return out;
+}
+
+int32_t vasa_wv2_clipboard_write(const char *text) {
+    if (text == NULL) {
+        return 0;
+    }
+    wchar_t *ws = vasa_wv2_utf8_to_wide(text);
+    if (ws == NULL) {
+        return 0;
+    }
+    size_t chars = wcslen(ws) + 1;
+    if (chars > SIZE_MAX / sizeof(wchar_t)) {
+        free(ws);
+        return 0;
+    }
+    HGLOBAL hmem = GlobalAlloc(GMEM_MOVEABLE, chars * sizeof(wchar_t));
+    if (hmem == NULL) {
+        free(ws);
+        return 0;
+    }
+    void *dst = GlobalLock(hmem);
+    if (dst == NULL) {
+        GlobalFree(hmem);
+        free(ws);
+        return 0;
+    }
+    memcpy(dst, ws, chars * sizeof(wchar_t));
+    GlobalUnlock(hmem);
+    free(ws);
+
+    if (!OpenClipboard(NULL)) {
+        GlobalFree(hmem);
+        return 0;
+    }
+    if (!EmptyClipboard()) {
+        CloseClipboard();
+        GlobalFree(hmem);
+        return 0;
+    }
+    if (SetClipboardData(CF_UNICODETEXT, hmem) == NULL) {
+        CloseClipboard();
+        GlobalFree(hmem);
+        return 0;
+    }
+    CloseClipboard();
+    return 1;
+}
+
+int32_t vasa_wv2_owned_str_len(const void *ptr) {
+    if (ptr == NULL) {
+        return -1;
+    }
+    size_t len = strlen((const char *)ptr);
+    return len > (size_t)INT32_MAX ? INT32_MAX : (int32_t)len;
+}
+
+int32_t vasa_wv2_owned_str_copy(const void *ptr, uint8_t *out, uint64_t cap) {
+    if (ptr == NULL || out == NULL) {
+        return -1;
+    }
+    size_t len = strlen((const char *)ptr);
+    size_t n = len < (size_t)cap ? len : (size_t)cap;
+    if (n > 0) {
+        memcpy(out, ptr, n);
+    }
+    return n > (size_t)INT32_MAX ? INT32_MAX : (int32_t)n;
+}
+
+void vasa_wv2_owned_str_free(void *ptr) {
+    free(ptr);
 }
 
 void vasa_wv2_mbox_focus(void *mbox) {
@@ -2438,7 +2913,7 @@ void vasa_wv2_mbox_reply_uri(
         if (SUCCEEDED(m->env->lpVtbl->CreateWebResourceResponse(
                 m->env, stream, final_status, reason, whdr != NULL ? whdr : L"", &resp)) && resp != NULL) {
             u->args->lpVtbl->put_Response(u->args, resp);
-            resp->lpVtbl->Release(resp);
+            resp->lpVtbl->Release((IUnknown *)resp);
         }
         free(whdr);
         if (stream != NULL) {
@@ -2535,6 +3010,7 @@ void *vasa_wv2_loop_new(void) {
         return NULL;
     }
     InitializeCriticalSection(&lp->lock);
+    atomic_init(&lp->ref_count, 1);
     lp->next_id = 1;
     return lp;
 }
@@ -2546,22 +3022,31 @@ void vasa_wv2_loop_free(void *loop) {
     }
     atomic_store_explicit(&lp->freed, 1, memory_order_release);
     EnterCriticalSection(&lp->lock);
-    for (size_t i = 0; i < lp->slot_count; i++) {
-        if (lp->slots[i].mbox != NULL) {
-            lp->slots[i].mbox->loop = NULL;
-            lp->slots[i].mbox->loop_window_id = 0;
-            vasa_wv2_mbox_release_ref(lp->slots[i].mbox);
-        }
-    }
-    free(lp->slots);
+    vasa_wv2_loop_slot_t *old_slots = lp->slots;
+    size_t old_count = lp->slot_count;
+    lp->slots = NULL;
+    lp->slot_count = 0;
+    lp->slot_cap = 0;
     while (lp->evt_head != NULL) {
         vasa_wv2_loop_evt_t *ev = lp->evt_head;
         lp->evt_head = ev->next;
         free(ev);
     }
+    lp->evt_tail = NULL;
     LeaveCriticalSection(&lp->lock);
-    DeleteCriticalSection(&lp->lock);
-    free(lp);
+
+    for (size_t i = 0; i < old_count; i++) {
+        vasa_wv2_mbox_t *sm = old_slots[i].mbox;
+        if (sm != NULL) {
+            sm->loop = NULL;
+            sm->loop_window_id = 0;
+            vasa_wv2_shutdown_widgets(sm);
+            vasa_wv2_mbox_release_ref(sm);
+            vasa_wv2_loop_release(lp);
+        }
+    }
+    free(old_slots);
+    vasa_wv2_loop_release(lp);
 }
 
 uint64_t vasa_wv2_loop_attach(void *loop, void *mbox) {
@@ -2588,6 +3073,7 @@ uint64_t vasa_wv2_loop_attach(void *loop, void *mbox) {
         lp->next_id = 1;
     }
     vasa_wv2_mbox_retain(m);
+    vasa_wv2_loop_retain(lp);
     m->loop = lp;
     m->loop_window_id = wid;
     lp->slots[lp->slot_count].id = wid;
@@ -2674,7 +3160,9 @@ int32_t vasa_wv2_loop_close_window(void *loop, uint64_t window_id) {
     if (m == NULL) {
         return 0;
     }
+    vasa_wv2_shutdown_widgets(m);
     vasa_wv2_mbox_release_ref(m);
+    vasa_wv2_loop_release(lp);
     return 1;
 }
 
@@ -2703,6 +3191,7 @@ int32_t vasa_wv2_loop_discard_window(void *loop, uint64_t window_id) {
         return 0;
     }
     vasa_wv2_mbox_release_ref(m);
+    vasa_wv2_loop_release(lp);
     return 1;
 }
 

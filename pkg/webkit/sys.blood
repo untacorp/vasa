@@ -74,6 +74,13 @@ pub extern service BridgeSys {
         focus_out_id: std.ffi.CULong,
     ) = "vasa_mbox_set_window_signals"
     @target(os: "linux")
+    fn vasa_mbox_set_desktop_signals(
+        mbox: Option<std.ffi.MutPtr<()>>,
+        configure_id: std.ffi.CULong,
+        state_id: std.ffi.CULong,
+        scale_id: std.ffi.CULong,
+    ) = "vasa_mbox_set_desktop_signals"
+    @target(os: "linux")
     fn vasa_mbox_set_intercept_close(
         mbox: Option<std.ffi.MutPtr<()>>,
         enabled: i32,
@@ -124,6 +131,25 @@ pub extern service BridgeSys {
         visible: i32,
     ) = "vasa_mbox_set_visible"
     @target(os: "linux")
+    fn vasa_mbox_set_position(
+        mbox: Option<std.ffi.MutPtr<()>>,
+        x: i32,
+        y: i32,
+    ) = "vasa_mbox_set_position"
+    @target(os: "linux")
+    fn vasa_mbox_center(mbox: Option<std.ffi.MutPtr<()>>) = "vasa_mbox_center"
+    @target(os: "linux")
+    fn vasa_mbox_minimize(mbox: Option<std.ffi.MutPtr<()>>) = "vasa_mbox_minimize"
+    @target(os: "linux")
+    fn vasa_mbox_maximize(mbox: Option<std.ffi.MutPtr<()>>) = "vasa_mbox_maximize"
+    @target(os: "linux")
+    fn vasa_mbox_unmaximize(mbox: Option<std.ffi.MutPtr<()>>) = "vasa_mbox_unmaximize"
+    @target(os: "linux")
+    fn vasa_mbox_set_always_on_top(
+        mbox: Option<std.ffi.MutPtr<()>>,
+        always_on_top: i32,
+    ) = "vasa_mbox_set_always_on_top"
+    @target(os: "linux")
     fn vasa_mbox_focus(mbox: Option<std.ffi.MutPtr<()>>) = "vasa_mbox_focus"
     @target(os: "linux")
     fn vasa_mbox_get_size(
@@ -131,6 +157,29 @@ pub extern service BridgeSys {
         @ptr mut out_w: [i32],
         @ptr mut out_h: [i32],
     ) -> i32 = "vasa_mbox_get_size"
+    @target(os: "linux")
+    fn vasa_mbox_run_file_dialog(
+        mbox: Option<std.ffi.MutPtr<()>>,
+        action: i32,
+        title: Option<std.ffi.CStr>,
+        default_dir: Option<std.ffi.CStr>,
+        default_name: Option<std.ffi.CStr>,
+        filters_spec: Option<std.ffi.CStr>,
+    ) -> Option<std.ffi.MutPtr<()>> = "vasa_mbox_run_file_dialog"
+    @target(os: "linux")
+    fn vasa_gtk_clipboard_read() -> Option<std.ffi.MutPtr<()>> = "vasa_gtk_clipboard_read"
+    @target(os: "linux")
+    fn vasa_gtk_clipboard_write(text: Option<std.ffi.CStr>) -> i32 = "vasa_gtk_clipboard_write"
+    @target(os: "linux")
+    fn vasa_owned_str_len(ptr: Option<std.ffi.Ptr<()>>) -> i32 = "vasa_owned_str_len"
+    @target(os: "linux")
+    fn vasa_owned_str_copy(
+        ptr: Option<std.ffi.Ptr<()>>,
+        @ptr mut out: [u8],
+        cap: u64,
+    ) -> i32 = "vasa_owned_str_copy"
+    @target(os: "linux")
+    fn vasa_owned_str_free(ptr: Option<std.ffi.MutPtr<()>>) = "vasa_owned_str_free"
     @target(os: "linux")
     fn vasa_mbox_set_init_script(
         mbox: Option<std.ffi.MutPtr<()>>,
@@ -285,6 +334,12 @@ pub extern service BridgeSys {
     fn vasa_focus_in_cb() -> Option<std.ffi.CFn<fn()>> = "vasa_focus_in_cb"
     @target(os: "linux")
     fn vasa_focus_out_cb() -> Option<std.ffi.CFn<fn()>> = "vasa_focus_out_cb"
+    @target(os: "linux")
+    fn vasa_configure_cb() -> Option<std.ffi.CFn<fn()>> = "vasa_configure_cb"
+    @target(os: "linux")
+    fn vasa_window_state_cb() -> Option<std.ffi.CFn<fn()>> = "vasa_window_state_cb"
+    @target(os: "linux")
+    fn vasa_scale_factor_cb() -> Option<std.ffi.CFn<fn()>> = "vasa_scale_factor_cb"
     @target(os: "linux")
     fn vasa_script_message_cb() -> Option<std.ffi.CFn<fn()>> = "vasa_script_message_cb"
     @target(os: "linux")

@@ -37,8 +37,27 @@ void vasa_wv2_mbox_set_resizable(void *mbox, int32_t resizable);
 void vasa_wv2_mbox_set_decorations(void *mbox, int32_t decorations);
 void vasa_wv2_mbox_set_fullscreen(void *mbox, int32_t fullscreen);
 void vasa_wv2_mbox_set_visible(void *mbox, int32_t visible);
+void vasa_wv2_mbox_set_position(void *mbox, int32_t x, int32_t y);
+void vasa_wv2_mbox_center(void *mbox);
+void vasa_wv2_mbox_minimize(void *mbox);
+void vasa_wv2_mbox_maximize(void *mbox);
+void vasa_wv2_mbox_unmaximize(void *mbox);
+void vasa_wv2_mbox_set_always_on_top(void *mbox, int32_t always_on_top);
 void vasa_wv2_mbox_focus(void *mbox);
 int32_t vasa_wv2_mbox_get_size(const void *mbox, int32_t *out_w, int32_t *out_h);
+void *vasa_wv2_mbox_run_file_dialog(
+    void *mbox,
+    int32_t action,
+    const char *title,
+    const char *default_dir,
+    const char *default_name,
+    const char *filters_spec
+);
+void *vasa_wv2_clipboard_read(void);
+int32_t vasa_wv2_clipboard_write(const char *text);
+int32_t vasa_wv2_owned_str_len(const void *ptr);
+int32_t vasa_wv2_owned_str_copy(const void *ptr, uint8_t *out, uint64_t cap);
+void vasa_wv2_owned_str_free(void *ptr);
 int32_t vasa_wv2_mbox_set_init_script(
     void *mbox,
     const char *script,

@@ -108,6 +108,67 @@ priv fn gtk_pop_ipc_message(session: Option<std.ffi.MutPtr<()>>, ro: Option<std.
     vasa.core.IpcMessage { raw_json, origin_uri, nav_id }
 }
 
+priv fn gtk_consume_owned_cstr(ptr_opt: Option<std.ffi.MutPtr<()>>, err_ctx: str) -> Option<str> needs { vasa.webkit.cabi.BridgeSys } fails { vasa.core.Error } {
+    if ptr_opt is .None {
+        return .None
+    }
+    let ro = ptr_opt.map { move p => std.ffi.Ptr.as_const(p) }
+    let byte_len = vasa.webkit.cabi.BridgeSys.vasa_owned_str_len(ro)
+    if byte_len < 0 {
+        vasa.webkit.cabi.BridgeSys.vasa_owned_str_free(ptr_opt)
+        return .None
+    }
+    if byte_len == 0 {
+        vasa.webkit.cabi.BridgeSys.vasa_owned_str_free(ptr_opt)
+        return .Some("")
+    }
+    let cap = byte_len.to_u64()
+    let buf = Vec.filled<u8>(cap, 0u8)
+    let copied = vasa.webkit.cabi.BridgeSys.vasa_owned_str_copy(ro, mut buf, cap)
+    vasa.webkit.cabi.BridgeSys.vasa_owned_str_free(ptr_opt)
+    if copied < 0 {
+        fail .Platform { message: err_ctx.clone() }
+    }
+    .Some(vasa.runtime.decode_copied_utf8(buf, copied, err_ctx)?)
+}
+
+priv fn gtk_run_file_dialog(
+    handle: vasa.runtime.WindowHandle,
+    action: i32,
+    options: view vasa.core.FileDialogOptions,
+) -> Option<str> needs { vasa.webkit.cabi.BridgeSys } fails { vasa.core.Error } {
+    let filters_spec = vasa.core.encode_dialog_filters(options)?
+    let mbox = gtk_require_live_mbox(handle)?
+    provide { std.mem.Arena } {
+        let title_cs: Option<std.ffi.CStr> = match options.title {
+            .Some(t) => .Some(vasa.runtime.to_cstr(t)?)
+            .None => .None
+        }
+        let dir_cs: Option<std.ffi.CStr> = match options.default_directory {
+            .Some(d) => .Some(vasa.runtime.to_cstr(d)?)
+            .None => .None
+        }
+        let name_cs: Option<std.ffi.CStr> = match options.default_name {
+            .Some(n) => .Some(vasa.runtime.to_cstr(n)?)
+            .None => .None
+        }
+        let filters_cs: Option<std.ffi.CStr> = if filters_spec.is_empty() {
+            .None
+        } else {
+            .Some(vasa.runtime.to_cstr(filters_spec)?)
+        }
+        let raw = vasa.webkit.cabi.BridgeSys.vasa_mbox_run_file_dialog(
+            .Some(mbox),
+            action,
+            title_cs,
+            dir_cs,
+            name_cs,
+            filters_cs,
+        )
+        gtk_consume_owned_cstr(raw, "non-UTF8 path returned by native file dialog")?
+    }
+}
+
 priv fn gtk_open_window_internal(
     config: vasa.core.WindowConfig,
     loop_handle: Option<std.ffi.MutPtr<()>>,
@@ -315,6 +376,42 @@ priv fn gtk_open_window_internal(
         size_alloc_id,
         focus_in_id,
         focus_out_id,
+    )
+
+    vasa.webkit.cabi.BridgeSys.vasa_mbox_retain(.Some(mbox))
+    let configure_id = vasa.webkit.cabi.WebKitSys.g_signal_connect_data(
+        .Some(win),
+        .Some(c"configure-event"),
+        vasa.webkit.cabi.BridgeSys.vasa_configure_cb(),
+        .Some(mbox),
+        vasa.webkit.cabi.BridgeSys.vasa_mbox_closure_cb(),
+        vasa.webkit.cabi.G_CONNECT_DEFAULT,
+    )
+
+    vasa.webkit.cabi.BridgeSys.vasa_mbox_retain(.Some(mbox))
+    let state_id = vasa.webkit.cabi.WebKitSys.g_signal_connect_data(
+        .Some(win),
+        .Some(c"window-state-event"),
+        vasa.webkit.cabi.BridgeSys.vasa_window_state_cb(),
+        .Some(mbox),
+        vasa.webkit.cabi.BridgeSys.vasa_mbox_closure_cb(),
+        vasa.webkit.cabi.G_CONNECT_DEFAULT,
+    )
+
+    vasa.webkit.cabi.BridgeSys.vasa_mbox_retain(.Some(mbox))
+    let scale_id = vasa.webkit.cabi.WebKitSys.g_signal_connect_data(
+        .Some(win),
+        .Some(c"notify::scale-factor"),
+        vasa.webkit.cabi.BridgeSys.vasa_scale_factor_cb(),
+        .Some(mbox),
+        vasa.webkit.cabi.BridgeSys.vasa_mbox_closure_cb(),
+        vasa.webkit.cabi.G_CONNECT_DEFAULT,
+    )
+    vasa.webkit.cabi.BridgeSys.vasa_mbox_set_desktop_signals(
+        .Some(mbox),
+        configure_id,
+        state_id,
+        scale_id,
     )
 
     if vasa.webkit.cabi.WebKitSys.webkit_user_content_manager_register_script_message_handler(.Some(mgr), .Some(c"__vasa")) == 0 {
@@ -532,6 +629,36 @@ pub layer GtkWebKit: vasa.runtime.WebViewHost needs { vasa.webkit.cabi.BridgeSys
         vasa.webkit.cabi.BridgeSys.vasa_mbox_set_visible(.Some(mbox), if visible { 1 } else { 0 })
     }
 
+    fn set_position(handle: vasa.runtime.WindowHandle, x: i32, y: i32) fails { vasa.core.Error } {
+        let mbox = gtk_require_live_mbox(handle)?
+        vasa.webkit.cabi.BridgeSys.vasa_mbox_set_position(.Some(mbox), x, y)
+    }
+
+    fn center(handle: vasa.runtime.WindowHandle) fails { vasa.core.Error } {
+        let mbox = gtk_require_live_mbox(handle)?
+        vasa.webkit.cabi.BridgeSys.vasa_mbox_center(.Some(mbox))
+    }
+
+    fn minimize(handle: vasa.runtime.WindowHandle) fails { vasa.core.Error } {
+        let mbox = gtk_require_live_mbox(handle)?
+        vasa.webkit.cabi.BridgeSys.vasa_mbox_minimize(.Some(mbox))
+    }
+
+    fn maximize(handle: vasa.runtime.WindowHandle) fails { vasa.core.Error } {
+        let mbox = gtk_require_live_mbox(handle)?
+        vasa.webkit.cabi.BridgeSys.vasa_mbox_maximize(.Some(mbox))
+    }
+
+    fn unmaximize(handle: vasa.runtime.WindowHandle) fails { vasa.core.Error } {
+        let mbox = gtk_require_live_mbox(handle)?
+        vasa.webkit.cabi.BridgeSys.vasa_mbox_unmaximize(.Some(mbox))
+    }
+
+    fn set_always_on_top(handle: vasa.runtime.WindowHandle, on_top: bool) fails { vasa.core.Error } {
+        let mbox = gtk_require_live_mbox(handle)?
+        vasa.webkit.cabi.BridgeSys.vasa_mbox_set_always_on_top(.Some(mbox), if on_top { 1 } else { 0 })
+    }
+
     fn focus(handle: vasa.runtime.WindowHandle) fails { vasa.core.Error } {
         let mbox = gtk_require_live_mbox(handle)?
         vasa.webkit.cabi.BridgeSys.vasa_mbox_focus(.Some(mbox))
@@ -547,6 +674,34 @@ pub layer GtkWebKit: vasa.runtime.WebViewHost needs { vasa.webkit.cabi.BridgeSys
             fail .Platform { message: "failed reading WebView window size" }
         }
         (out_w[0], out_h[0])
+    }
+
+    fn open_file(handle: vasa.runtime.WindowHandle, options: view vasa.core.FileDialogOptions) -> Option<str> fails { vasa.core.Error } {
+        gtk_run_file_dialog(handle, 0, options)?
+    }
+
+    fn save_file(handle: vasa.runtime.WindowHandle, options: view vasa.core.FileDialogOptions) -> Option<str> fails { vasa.core.Error } {
+        gtk_run_file_dialog(handle, 1, options)?
+    }
+
+    fn open_folder(handle: vasa.runtime.WindowHandle, options: view vasa.core.FileDialogOptions) -> Option<str> fails { vasa.core.Error } {
+        gtk_run_file_dialog(handle, 2, options)?
+    }
+
+    fn clipboard_read_text(handle: vasa.runtime.WindowHandle) -> Option<str> fails { vasa.core.Error } {
+        let _mbox = gtk_require_live_mbox(handle)?
+        let raw = vasa.webkit.cabi.BridgeSys.vasa_gtk_clipboard_read()
+        gtk_consume_owned_cstr(raw, "non-UTF8 clipboard text")?
+    }
+
+    fn clipboard_write_text(handle: vasa.runtime.WindowHandle, text: str) fails { vasa.core.Error } {
+        let _mbox = gtk_require_live_mbox(handle)?
+        provide { std.mem.Arena } {
+            let cs = vasa.runtime.to_cstr(text)?
+            if vasa.webkit.cabi.BridgeSys.vasa_gtk_clipboard_write(.Some(cs)) == 0 {
+                fail .Platform { message: "clipboard write unavailable on current display" }
+            }
+        }
     }
 
     fn close(handle: vasa.runtime.WindowHandle) {
@@ -591,23 +746,8 @@ pub layer GtkWebKit: vasa.runtime.WebViewHost needs { vasa.webkit.cabi.BridgeSys
             if got != 0 {
                 let win_id = vasa.core.WindowId { raw: wid_arr[0] }
                 let k = kind_arr[0]
-                if k == 7 {
-                    return .Some(vasa.runtime.HostLoopEvent { window_id: win_id, kind: .Window(.Destroyed) })
-                }
-                if k == 6 {
-                    return .Some(vasa.runtime.HostLoopEvent { window_id: win_id, kind: .Window(.CloseRequested) })
-                }
-                if k == 4 {
-                    return .Some(vasa.runtime.HostLoopEvent {
-                        window_id: win_id,
-                        kind: .Window(.Resized { width: arg0_arr[0], height: arg1_arr[0] }),
-                    })
-                }
-                if k == 5 {
-                    return .Some(vasa.runtime.HostLoopEvent {
-                        window_id: win_id,
-                        kind: .Window(.Focused(arg0_arr[0] != 0)),
-                    })
+                if vasa.runtime.decode_window_event_code(k, arg0_arr[0], arg1_arr[0]) is .Some(win_ev) {
+                    return .Some(vasa.runtime.HostLoopEvent { window_id: win_id, kind: .Window(win_ev) })
                 }
                 let mbox = vasa.webkit.cabi.BridgeSys.vasa_loop_window_mbox(loop_handle, win_id.raw)
                 let ro_mbox = mbox.map { move p => std.ffi.Ptr.as_const(p) }

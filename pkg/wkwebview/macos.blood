@@ -193,6 +193,67 @@ priv fn wk_open_window_internal(
     }
 }
 
+priv fn wk_consume_owned_cstr(ptr_opt: Option<std.ffi.MutPtr<()>>, err_ctx: str) -> Option<str> needs { vasa.wkwebview.cabi.WKBridgeSys } fails { vasa.core.Error } {
+    if ptr_opt is .None {
+        return .None
+    }
+    let ro = ptr_opt.map { move p => std.ffi.Ptr.as_const(p) }
+    let byte_len = vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_owned_str_len(ro)
+    if byte_len < 0 {
+        vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_owned_str_free(ptr_opt)
+        return .None
+    }
+    if byte_len == 0 {
+        vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_owned_str_free(ptr_opt)
+        return .Some("")
+    }
+    let cap = byte_len.to_u64()
+    let buf = Vec.filled<u8>(cap, 0u8)
+    let copied = vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_owned_str_copy(ro, mut buf, cap)
+    vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_owned_str_free(ptr_opt)
+    if copied < 0 {
+        fail .Platform { message: err_ctx.clone() }
+    }
+    .Some(vasa.runtime.decode_copied_utf8(buf, copied, err_ctx)?)
+}
+
+priv fn wk_run_file_dialog(
+    handle: vasa.runtime.WindowHandle,
+    action: i32,
+    options: view vasa.core.FileDialogOptions,
+) -> Option<str> needs { vasa.wkwebview.cabi.WKBridgeSys } fails { vasa.core.Error } {
+    let filters_spec = vasa.core.encode_dialog_filters(options)?
+    let mbox = wk_require_live_mbox(handle)?
+    provide { std.mem.Arena } {
+        let title_cs: Option<std.ffi.CStr> = match options.title {
+            .Some(t) => .Some(vasa.runtime.to_cstr(t)?)
+            .None => .None
+        }
+        let dir_cs: Option<std.ffi.CStr> = match options.default_directory {
+            .Some(d) => .Some(vasa.runtime.to_cstr(d)?)
+            .None => .None
+        }
+        let name_cs: Option<std.ffi.CStr> = match options.default_name {
+            .Some(n) => .Some(vasa.runtime.to_cstr(n)?)
+            .None => .None
+        }
+        let filters_cs: Option<std.ffi.CStr> = if filters_spec.is_empty() {
+            .None
+        } else {
+            .Some(vasa.runtime.to_cstr(filters_spec)?)
+        }
+        let raw = vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_mbox_run_file_dialog(
+            .Some(mbox),
+            action,
+            title_cs,
+            dir_cs,
+            name_cs,
+            filters_cs,
+        )
+        wk_consume_owned_cstr(raw, "non-UTF8 path returned by macOS file dialog")?
+    }
+}
+
 pub layer WKWebView: vasa.runtime.WebViewHost needs { vasa.wkwebview.cabi.WKBridgeSys } {
     fn open(config: vasa.core.WindowConfig) -> vasa.runtime.WindowHandle fails { vasa.core.Error } {
         wk_open_window_internal(config, .None)?
@@ -375,6 +436,36 @@ pub layer WKWebView: vasa.runtime.WebViewHost needs { vasa.wkwebview.cabi.WKBrid
         vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_mbox_set_visible(.Some(mbox), if visible { 1 } else { 0 })
     }
 
+    fn set_position(handle: vasa.runtime.WindowHandle, x: i32, y: i32) fails { vasa.core.Error } {
+        let mbox = wk_require_live_mbox(handle)?
+        vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_mbox_set_position(.Some(mbox), x, y)
+    }
+
+    fn center(handle: vasa.runtime.WindowHandle) fails { vasa.core.Error } {
+        let mbox = wk_require_live_mbox(handle)?
+        vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_mbox_center(.Some(mbox))
+    }
+
+    fn minimize(handle: vasa.runtime.WindowHandle) fails { vasa.core.Error } {
+        let mbox = wk_require_live_mbox(handle)?
+        vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_mbox_minimize(.Some(mbox))
+    }
+
+    fn maximize(handle: vasa.runtime.WindowHandle) fails { vasa.core.Error } {
+        let mbox = wk_require_live_mbox(handle)?
+        vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_mbox_maximize(.Some(mbox))
+    }
+
+    fn unmaximize(handle: vasa.runtime.WindowHandle) fails { vasa.core.Error } {
+        let mbox = wk_require_live_mbox(handle)?
+        vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_mbox_unmaximize(.Some(mbox))
+    }
+
+    fn set_always_on_top(handle: vasa.runtime.WindowHandle, on_top: bool) fails { vasa.core.Error } {
+        let mbox = wk_require_live_mbox(handle)?
+        vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_mbox_set_always_on_top(.Some(mbox), if on_top { 1 } else { 0 })
+    }
+
     fn focus(handle: vasa.runtime.WindowHandle) fails { vasa.core.Error } {
         let mbox = wk_require_live_mbox(handle)?
         vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_mbox_focus(.Some(mbox))
@@ -390,6 +481,34 @@ pub layer WKWebView: vasa.runtime.WebViewHost needs { vasa.wkwebview.cabi.WKBrid
             fail .Platform { message: "failed reading WKWebView window size" }
         }
         (out_w[0], out_h[0])
+    }
+
+    fn open_file(handle: vasa.runtime.WindowHandle, options: view vasa.core.FileDialogOptions) -> Option<str> fails { vasa.core.Error } {
+        wk_run_file_dialog(handle, 0, options)?
+    }
+
+    fn save_file(handle: vasa.runtime.WindowHandle, options: view vasa.core.FileDialogOptions) -> Option<str> fails { vasa.core.Error } {
+        wk_run_file_dialog(handle, 1, options)?
+    }
+
+    fn open_folder(handle: vasa.runtime.WindowHandle, options: view vasa.core.FileDialogOptions) -> Option<str> fails { vasa.core.Error } {
+        wk_run_file_dialog(handle, 2, options)?
+    }
+
+    fn clipboard_read_text(handle: vasa.runtime.WindowHandle) -> Option<str> fails { vasa.core.Error } {
+        let _mbox = wk_require_live_mbox(handle)?
+        let raw = vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_clipboard_read()
+        wk_consume_owned_cstr(raw, "non-UTF8 clipboard text on macOS")?
+    }
+
+    fn clipboard_write_text(handle: vasa.runtime.WindowHandle, text: str) fails { vasa.core.Error } {
+        let _mbox = wk_require_live_mbox(handle)?
+        provide { std.mem.Arena } {
+            let cs = vasa.runtime.to_cstr(text)?
+            if vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_clipboard_write(.Some(cs)) == 0 {
+                fail .Platform { message: "macOS pasteboard write failed" }
+            }
+        }
     }
 
     fn close(handle: vasa.runtime.WindowHandle) {
@@ -431,23 +550,8 @@ pub layer WKWebView: vasa.runtime.WebViewHost needs { vasa.wkwebview.cabi.WKBrid
             if got != 0 {
                 let win_id = vasa.core.WindowId { raw: wid_arr[0] }
                 let k = kind_arr[0]
-                if k == 7 {
-                    return .Some(vasa.runtime.HostLoopEvent { window_id: win_id, kind: .Window(.Destroyed) })
-                }
-                if k == 6 {
-                    return .Some(vasa.runtime.HostLoopEvent { window_id: win_id, kind: .Window(.CloseRequested) })
-                }
-                if k == 4 {
-                    return .Some(vasa.runtime.HostLoopEvent {
-                        window_id: win_id,
-                        kind: .Window(.Resized { width: arg0_arr[0], height: arg1_arr[0] }),
-                    })
-                }
-                if k == 5 {
-                    return .Some(vasa.runtime.HostLoopEvent {
-                        window_id: win_id,
-                        kind: .Window(.Focused(arg0_arr[0] != 0)),
-                    })
+                if vasa.runtime.decode_window_event_code(k, arg0_arr[0], arg1_arr[0]) is .Some(win_ev) {
+                    return .Some(vasa.runtime.HostLoopEvent { window_id: win_id, kind: .Window(win_ev) })
                 }
                 let mbox = vasa.wkwebview.cabi.WKBridgeSys.vasa_wk_loop_window_mbox(loop_handle, win_id.raw)
                 let ro_mbox = mbox.map { move p => std.ffi.Ptr.as_const(p) }

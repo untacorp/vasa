@@ -208,6 +208,67 @@ priv fn wv2_open_window_internal(
     }
 }
 
+priv fn wv2_consume_owned_cstr(ptr_opt: Option<std.ffi.MutPtr<()>>, err_ctx: str) -> Option<str> needs { vasa.webview2.cabi.WebView2Sys } fails { vasa.core.Error } {
+    if ptr_opt is .None {
+        return .None
+    }
+    let ro = ptr_opt.map { move p => std.ffi.Ptr.as_const(p) }
+    let byte_len = vasa.webview2.cabi.WebView2Sys.vasa_wv2_owned_str_len(ro)
+    if byte_len < 0 {
+        vasa.webview2.cabi.WebView2Sys.vasa_wv2_owned_str_free(ptr_opt)
+        return .None
+    }
+    if byte_len == 0 {
+        vasa.webview2.cabi.WebView2Sys.vasa_wv2_owned_str_free(ptr_opt)
+        return .Some("")
+    }
+    let cap = byte_len.to_u64()
+    let buf = Vec.filled<u8>(cap, 0u8)
+    let copied = vasa.webview2.cabi.WebView2Sys.vasa_wv2_owned_str_copy(ro, mut buf, cap)
+    vasa.webview2.cabi.WebView2Sys.vasa_wv2_owned_str_free(ptr_opt)
+    if copied < 0 {
+        fail .Platform { message: err_ctx.clone() }
+    }
+    .Some(vasa.runtime.decode_copied_utf8(buf, copied, err_ctx)?)
+}
+
+priv fn wv2_run_file_dialog(
+    handle: vasa.runtime.WindowHandle,
+    action: i32,
+    options: view vasa.core.FileDialogOptions,
+) -> Option<str> needs { vasa.webview2.cabi.WebView2Sys } fails { vasa.core.Error } {
+    let filters_spec = vasa.core.encode_dialog_filters(options)?
+    let mbox = wv2_require_live_mbox(handle)?
+    provide { std.mem.Arena } {
+        let title_cs: Option<std.ffi.CStr> = match options.title {
+            .Some(t) => .Some(vasa.runtime.to_cstr(t)?)
+            .None => .None
+        }
+        let dir_cs: Option<std.ffi.CStr> = match options.default_directory {
+            .Some(d) => .Some(vasa.runtime.to_cstr(d)?)
+            .None => .None
+        }
+        let name_cs: Option<std.ffi.CStr> = match options.default_name {
+            .Some(n) => .Some(vasa.runtime.to_cstr(n)?)
+            .None => .None
+        }
+        let filters_cs: Option<std.ffi.CStr> = if filters_spec.is_empty() {
+            .None
+        } else {
+            .Some(vasa.runtime.to_cstr(filters_spec)?)
+        }
+        let raw = vasa.webview2.cabi.WebView2Sys.vasa_wv2_mbox_run_file_dialog(
+            .Some(mbox),
+            action,
+            title_cs,
+            dir_cs,
+            name_cs,
+            filters_cs,
+        )
+        wv2_consume_owned_cstr(raw, "non-UTF8 path returned by Windows file dialog")?
+    }
+}
+
 pub layer WebView2: vasa.runtime.WebViewHost needs { vasa.webview2.cabi.WebView2Sys } {
     fn open(config: vasa.core.WindowConfig) -> vasa.runtime.WindowHandle fails { vasa.core.Error } {
         wv2_open_window_internal(config, .None)?
@@ -391,6 +452,36 @@ pub layer WebView2: vasa.runtime.WebViewHost needs { vasa.webview2.cabi.WebView2
         vasa.webview2.cabi.WebView2Sys.vasa_wv2_mbox_set_visible(.Some(mbox), if visible { 1 } else { 0 })
     }
 
+    fn set_position(handle: vasa.runtime.WindowHandle, x: i32, y: i32) fails { vasa.core.Error } {
+        let mbox = wv2_require_live_mbox(handle)?
+        vasa.webview2.cabi.WebView2Sys.vasa_wv2_mbox_set_position(.Some(mbox), x, y)
+    }
+
+    fn center(handle: vasa.runtime.WindowHandle) fails { vasa.core.Error } {
+        let mbox = wv2_require_live_mbox(handle)?
+        vasa.webview2.cabi.WebView2Sys.vasa_wv2_mbox_center(.Some(mbox))
+    }
+
+    fn minimize(handle: vasa.runtime.WindowHandle) fails { vasa.core.Error } {
+        let mbox = wv2_require_live_mbox(handle)?
+        vasa.webview2.cabi.WebView2Sys.vasa_wv2_mbox_minimize(.Some(mbox))
+    }
+
+    fn maximize(handle: vasa.runtime.WindowHandle) fails { vasa.core.Error } {
+        let mbox = wv2_require_live_mbox(handle)?
+        vasa.webview2.cabi.WebView2Sys.vasa_wv2_mbox_maximize(.Some(mbox))
+    }
+
+    fn unmaximize(handle: vasa.runtime.WindowHandle) fails { vasa.core.Error } {
+        let mbox = wv2_require_live_mbox(handle)?
+        vasa.webview2.cabi.WebView2Sys.vasa_wv2_mbox_unmaximize(.Some(mbox))
+    }
+
+    fn set_always_on_top(handle: vasa.runtime.WindowHandle, on_top: bool) fails { vasa.core.Error } {
+        let mbox = wv2_require_live_mbox(handle)?
+        vasa.webview2.cabi.WebView2Sys.vasa_wv2_mbox_set_always_on_top(.Some(mbox), if on_top { 1 } else { 0 })
+    }
+
     fn focus(handle: vasa.runtime.WindowHandle) fails { vasa.core.Error } {
         let mbox = wv2_require_live_mbox(handle)?
         vasa.webview2.cabi.WebView2Sys.vasa_wv2_mbox_focus(.Some(mbox))
@@ -406,6 +497,34 @@ pub layer WebView2: vasa.runtime.WebViewHost needs { vasa.webview2.cabi.WebView2
             fail .Platform { message: "failed reading WebView2 window size" }
         }
         (out_w[0], out_h[0])
+    }
+
+    fn open_file(handle: vasa.runtime.WindowHandle, options: view vasa.core.FileDialogOptions) -> Option<str> fails { vasa.core.Error } {
+        wv2_run_file_dialog(handle, 0, options)?
+    }
+
+    fn save_file(handle: vasa.runtime.WindowHandle, options: view vasa.core.FileDialogOptions) -> Option<str> fails { vasa.core.Error } {
+        wv2_run_file_dialog(handle, 1, options)?
+    }
+
+    fn open_folder(handle: vasa.runtime.WindowHandle, options: view vasa.core.FileDialogOptions) -> Option<str> fails { vasa.core.Error } {
+        wv2_run_file_dialog(handle, 2, options)?
+    }
+
+    fn clipboard_read_text(handle: vasa.runtime.WindowHandle) -> Option<str> fails { vasa.core.Error } {
+        let _mbox = wv2_require_live_mbox(handle)?
+        let raw = vasa.webview2.cabi.WebView2Sys.vasa_wv2_clipboard_read()
+        wv2_consume_owned_cstr(raw, "non-UTF8 clipboard text on Windows")?
+    }
+
+    fn clipboard_write_text(handle: vasa.runtime.WindowHandle, text: str) fails { vasa.core.Error } {
+        let _mbox = wv2_require_live_mbox(handle)?
+        provide { std.mem.Arena } {
+            let cs = vasa.runtime.to_cstr(text)?
+            if vasa.webview2.cabi.WebView2Sys.vasa_wv2_clipboard_write(.Some(cs)) == 0 {
+                fail .Platform { message: "Windows clipboard write failed" }
+            }
+        }
     }
 
     fn close(handle: vasa.runtime.WindowHandle) {
@@ -447,23 +566,8 @@ pub layer WebView2: vasa.runtime.WebViewHost needs { vasa.webview2.cabi.WebView2
             if got != 0 {
                 let win_id = vasa.core.WindowId { raw: wid_arr[0] }
                 let k = kind_arr[0]
-                if k == 7 {
-                    return .Some(vasa.runtime.HostLoopEvent { window_id: win_id, kind: .Window(.Destroyed) })
-                }
-                if k == 6 {
-                    return .Some(vasa.runtime.HostLoopEvent { window_id: win_id, kind: .Window(.CloseRequested) })
-                }
-                if k == 4 {
-                    return .Some(vasa.runtime.HostLoopEvent {
-                        window_id: win_id,
-                        kind: .Window(.Resized { width: arg0_arr[0], height: arg1_arr[0] }),
-                    })
-                }
-                if k == 5 {
-                    return .Some(vasa.runtime.HostLoopEvent {
-                        window_id: win_id,
-                        kind: .Window(.Focused(arg0_arr[0] != 0)),
-                    })
+                if vasa.runtime.decode_window_event_code(k, arg0_arr[0], arg1_arr[0]) is .Some(win_ev) {
+                    return .Some(vasa.runtime.HostLoopEvent { window_id: win_id, kind: .Window(win_ev) })
                 }
                 let mbox = vasa.webview2.cabi.WebView2Sys.vasa_wv2_loop_window_mbox(loop_handle, win_id.raw)
                 let ro_mbox = mbox.map { move p => std.ffi.Ptr.as_const(p) }
