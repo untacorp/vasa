@@ -39,15 +39,107 @@ jobs:
           ./vasa --version
           ./vasa doctor
 
-      - name: Build and Xvfb smoke-test hello_vasa WebKitGTK example
+      - name: Package hello_vasa Linux bundle and run Xvfb smoke test
         run: |
-          blood build hello_vasa.main -o ./hello_vasa
+          ./vasa build hello_vasa.main \
+            --manifest examples/hello_vasa/package.blood \
+            --src examples/hello_vasa/src \
+            --ui examples/hello_vasa/ui \
+            --out-dir /tmp/vasa-dist \
+            --format tar \
+            --name hello_vasa
+          test -s /tmp/vasa-dist/hello_vasa-0.1.0-linux-amd64.tar.gz
           set +e
-          xvfb-run -a timeout --kill-after=1 3 ./hello_vasa >/tmp/vasa_xvfb.log 2>&1 </dev/null
+          xvfb-run -a timeout --kill-after=1 3 /tmp/vasa-dist/hello_vasa.AppDir/AppRun >/tmp/vasa_xvfb.log 2>&1 </dev/null
           rc=$?
           set -e
           cat /tmp/vasa_xvfb.log || true
-          rm -f /tmp/vasa_xvfb.log ./hello_vasa ./vasa
+          rm -rf /tmp/vasa_xvfb.log /tmp/vasa-dist ./vasa
           if [ "$rc" -ne 124 ] && [ "$rc" -ne 0 ]; then
             exit "$rc"
           fi
+
+  verify-macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blood 0.0.25 (macos-arm64)
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o /tmp/install-blood.sh
+          sh /tmp/install-blood.sh
+          BLOOD_TOOLCHAIN=local "$HOME/.blood/bin/blood" toolchain install 0.0.25
+          BLOOD_TOOLCHAIN=local "$HOME/.blood/bin/blood" toolchain default 0.0.25
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Check, lint, test, and bundle hello_vasa.app
+        run: |
+          blood --version
+          blood check
+          blood lint
+          blood test
+          blood build vasa.cli.main -o ./vasa
+          ./vasa --version
+          ./vasa doctor
+          ./vasa build hello_vasa.main \
+            --manifest examples/hello_vasa/package.blood \
+            --src examples/hello_vasa/src \
+            --ui examples/hello_vasa/ui \
+            --out-dir /tmp/vasa-dist \
+            --format app \
+            --name hello_vasa
+          test -x /tmp/vasa-dist/hello_vasa.app/Contents/MacOS/hello_vasa
+          test -s /tmp/vasa-dist/hello_vasa.app/Contents/Info.plist
+          rm -rf /tmp/vasa-dist ./vasa
+
+  verify-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blood 0.0.25 (windows-x86_64) & WebView2Loader.dll
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $bloodDir = "$env:RUNNER_TEMP\blood"
+          New-Item -ItemType Directory -Force -Path $bloodDir | Out-Null
+          $zipPath = "$env:RUNNER_TEMP\blood-0.0.25-windows-x86_64.zip"
+          Invoke-WebRequest -Uri "https://github.com/anomalyco/blood/releases/download/v0.0.25/blood-0.0.25-windows-x86_64.zip" -OutFile $zipPath
+          Expand-Archive -Path $zipPath -DestinationPath $bloodDir -Force
+          $bloodDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+          $wv2Zip = "$env:RUNNER_TEMP\Microsoft.Web.WebView2.zip"
+          $wv2Dir = "$env:RUNNER_TEMP\wv2"
+          Invoke-WebRequest -Uri "https://www.nuget.org/api/v2/package/Microsoft.Web.WebView2/1.0.2903.40" -OutFile $wv2Zip
+          Expand-Archive -Path $wv2Zip -DestinationPath $wv2Dir -Force
+          $loaderDir = Join-Path $wv2Dir "build\native\x64"
+          $loaderDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Locate Clang & check, test, and stage Windows bundle
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $llvmBin = "C:\Program Files\LLVM\bin"
+          if (Test-Path "$llvmBin\clang.exe") {
+            "$llvmBin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+            $env:PATH = "$llvmBin;$env:PATH"
+          }
+          blood --version
+          blood check
+          blood test
+          blood build vasa.cli.main -o .\vasa.exe
+          .\vasa.exe --version
+          .\vasa.exe doctor
+          .\vasa.exe build hello_vasa.main `
+            --manifest examples\hello_vasa\package.blood `
+            --src examples\hello_vasa\src `
+            --ui examples\hello_vasa\ui `
+            --out-dir "$env:RUNNER_TEMP\vasa-dist" `
+            --format dir `
+            --name hello_vasa `
+            --webview2-loader "$env:RUNNER_TEMP\wv2\build\native\x64\WebView2Loader.dll"
+          if (-not (Test-Path "$env:RUNNER_TEMP\vasa-dist\hello_vasa\hello_vasa.exe")) { exit 1 }
+          if (-not (Test-Path "$env:RUNNER_TEMP\vasa-dist\hello_vasa\WebView2Loader.dll")) { exit 1 }
+          Remove-Item -Force -ErrorAction SilentlyContinue .\vasa.exe

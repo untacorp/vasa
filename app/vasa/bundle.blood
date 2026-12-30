@@ -1,0 +1,712 @@
+/// Cross-platform OS bundle staging (`AppDir`, `.tar.gz`, `.deb`, macOS `.app`, Windows portable dir)
+/// and `vasa build` CLI runner.
+namespace vasa.cli
+
+@derive(cli.Command)
+@cli.Command(
+    name: "vasa build",
+    version: "0.1.0",
+    about: "Build a Blood WebView app binary and stage an OS distribution bundle",
+)
+pub struct BuildArgs {
+    @cli.Command(positional: true, value_name: "ENTRY", help: "Blood entry symbol (defaults to package.blood entry)")
+    pub entry: Option<str> = .None
+
+    @cli.Command(long: "name", value_name: "NAME", help: "Application/bundle name (defaults to package name)")
+    pub app_name: Option<str> = .None
+
+    @cli.Command(long: "bundle-version", value_name: "VER", help: "Bundle version string (defaults to package version or 0.1.0)")
+    pub bundle_version: Option<str> = .None
+
+    @cli.Command(long: "bundle-id", value_name: "ID", help: "Reverse-DNS bundle identifier (e.g. com.example.app)")
+    pub bundle_id: Option<str> = .None
+
+    @cli.Command(long: "out-dir", value_name: "DIR", help: "Output staging directory")
+    pub out_dir: str = "dist"
+
+    @cli.Command(long: "format", value_name: "FMT", help: "Bundle format: auto | dir | tar | deb | app | zip")
+    pub format: Option<str> = .None
+
+    @cli.Command(long: "target", value_name: "TRIPLE", help: "Optional Blood build --target triple")
+    pub target: Option<str> = .None
+
+    @cli.Command(long: "icon", value_name: "FILE", help: "Optional application icon path")
+    pub icon: Option<str> = .None
+
+    @cli.Command(long: "src", value_name: "DIR", help: "Blood source directory for vasa gen")
+    pub src_dir: str = "src"
+
+    @cli.Command(long: "ui", value_name: "DIR", help: "Frontend UI directory for vasa gen")
+    pub ui_dir: str = "ui"
+
+    @cli.Command(long: "manifest", value_name: "FILE", help: "Path to package.blood")
+    pub manifest_path: str = "package.blood"
+
+    @cli.Command(long: "webview2-loader", value_name: "DLL", help: "Optional path to WebView2Loader.dll for Windows bundles")
+    pub webview2_loader: Option<str> = .None
+
+    @cli.Command(long: "dev", help: "Build unoptimized dev binary instead of release")
+    pub dev: bool = false
+
+    @cli.Command(long: "no-gen", help: "Skip automatic vasa gen pass before building")
+    pub no_gen: bool = false
+
+    @cli.Command(long: "dry-run", help: "Stage bundle metadata only without invoking blood build or archivers")
+    pub dry_run: bool = false
+}
+
+@derive(Copy)
+pub enum BundleOs {
+    Linux
+    MacOs
+    Windows
+}
+
+@derive(Copy)
+pub enum BundleFormat {
+    Dir
+    TarGz
+    Deb
+    MacApp
+    Zip
+}
+
+pub struct MacOsBundleInfo {
+    pub app_name: str
+    pub bundle_id: str
+    pub version: str
+    pub executable: str
+    pub has_icon: bool
+}
+
+pub struct PackageMeta {
+    pub name: str
+    pub version: str
+    pub entry: str
+}
+
+pub struct ResolvedBuildSpec {
+    pub entry: str
+    pub app_name: str
+    pub version: str
+    pub bundle_id: str
+    pub bundle_os: BundleOs
+    pub format: BundleFormat
+    pub stage_dir: str
+    pub bin_path: str
+    pub artifact_path: str
+}
+
+priv fn xml_escape(s: str) -> str fails { vasa.core.Error } {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 16)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '&' {
+            out.push_str("&amp;")
+        } else if b == '<' {
+            out.push_str("&lt;")
+        } else if b == '>' {
+            out.push_str("&gt;")
+        } else if b == '"' {
+            out.push_str("&quot;")
+        } else if b == '\'' {
+            out.push_str("&apos;")
+        } else if b >= 0x20u8 || b == '\t' {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch {
+        std.Malformed => fail .Config { message: "invalid UTF-8 in macOS bundle metadata" }
+    }
+}
+
+priv fn single_line_clean(s: str) -> str fails { vasa.core.Error } {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 0x20u8 && b != 0x7fu8 {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch {
+        std.Malformed => fail .Config { message: "invalid UTF-8 in Linux bundle metadata" }
+    }
+}
+
+priv fn validate_safe_ident(label: str, raw: str) fails { vasa.core.Error } {
+    let clean = raw.trim()
+    if clean.is_empty() || clean == "." {
+        fail .Config { message: "${label} cannot be empty or `.`" }
+    }
+    if clean.contains("..") || clean.contains("/") || clean.contains("\\") {
+        fail .InvalidPath { path: clean }
+    }
+    for i in 0..clean.len() {
+        let b = clean.byte(i)
+        let ok_char = (b >= 'a' && b <= 'z')
+            || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9')
+            || b == '_'
+            || b == '-'
+            || b == '.'
+        if !ok_char {
+            fail .Config { message: "${label} contains disallowed character (only ASCII letters, digits, `_`, `-`, `.` allowed)" }
+        }
+    }
+}
+
+priv fn deb_package_slug(raw: str) -> str {
+    let lower = vasa.core.ascii_lower(sanitize_pkg_name(raw)).replace("_", "-")
+    let trimmed = lower.trim()
+    if trimmed.is_empty() {
+        return "vasa-app"
+    }
+    let first = trimmed.byte(0)
+    let valid_start = (first >= 'a' && first <= 'z') || (first >= '0' && first <= '9')
+    let base = if valid_start { trimmed } else { "app-${trimmed}" }
+    if base.len() < 2 {
+        "app-${base}"
+    } else {
+        base
+    }
+}
+
+priv fn extract_quoted_field(line: str, key: str) -> Option<str> {
+    let trimmed = line.trim()
+    if !trimmed.starts_with(key) {
+        return .None
+    }
+    let q1 = trimmed.find("\"") catch { std.NotFound => return .None }
+    let rest: view str = trimmed[(q1 + 1)..trimmed.len()]
+    let q2 = ("${rest}").find("\"") catch { std.NotFound => return .None }
+    .Some("${rest[0..q2]}")
+}
+
+/// Parses `name`, `version`, and `entry` from a `package.blood` manifest when present.
+pub fn read_package_meta(manifest_path: str) -> PackageMeta needs { std.sys.Fs } fails { vasa.core.Error } {
+    let out_name = ""
+    let out_ver = "0.1.0"
+    let has_ver = false
+    let out_entry = ""
+    let has_file = std.sys.Fs.exists(manifest_path) catch {
+        std.sys.IoError { kind, path } => fail .Config { message: "failed probing `${path}`: ${kind}" }
+    }
+    if !has_file {
+        return PackageMeta { name: out_name, version: out_ver, entry: out_entry }
+    }
+    let text = std.sys.Fs.read_text(manifest_path) catch {
+        std.sys.IoError { kind, path } => fail .Config { message: "failed reading `${path}`: ${kind}" }
+        std.Malformed => fail .Config { message: "manifest `${manifest_path}` is not valid UTF-8" }
+    }
+    for line in text.lines() {
+        if out_name.is_empty() {
+            if extract_quoted_field(line, "name:") is .Some(n) {
+                out_name = n
+            }
+        }
+        if !has_ver {
+            if extract_quoted_field(line, "version:") is .Some(v) {
+                out_ver = v
+                has_ver = true
+            }
+        }
+        if out_entry.is_empty() {
+            if extract_quoted_field(line, "entry:") is .Some(e) {
+                out_entry = e
+            }
+        }
+    }
+    PackageMeta { name: out_name, version: out_ver, entry: out_entry }
+}
+
+/// Maps `--target` or current host OS to `BundleOs`.
+pub fn detect_bundle_os(target: Option<str>) -> BundleOs fails { vasa.core.Error } {
+    if target is .Some(t) {
+        let lower = vasa.core.ascii_lower(t)
+        if lower.contains("darwin") || lower.contains("macos") {
+            return .MacOs
+        }
+        if lower.contains("windows") {
+            return .Windows
+        }
+        if lower.contains("linux") {
+            return .Linux
+        }
+        fail .Config { message: "unsupported bundle target `${t}`" }
+    }
+    match std.os.target() {
+        .MacOs => .MacOs
+        .Windows => .Windows
+        .Linux | .Wasm => .Linux
+    }
+}
+
+/// Resolves bundle format from explicit `--format` and target OS.
+pub fn resolve_bundle_format(fmt_opt: Option<str>, os: BundleOs) -> BundleFormat fails { vasa.core.Error } {
+    let raw = match fmt_opt {
+        .Some(f) => vasa.core.ascii_lower(f.trim())
+        .None => "auto"
+    }
+    if raw == "auto" {
+        return match os {
+            .Linux => .TarGz
+            .MacOs => .MacApp
+            .Windows => .Dir
+        }
+    }
+    if raw == "dir" || raw == "appdir" {
+        return .Dir
+    }
+    if raw == "tar" || raw == "tar.gz" || raw == "tgz" {
+        return .TarGz
+    }
+    if raw == "deb" {
+        if !(os is .Linux) {
+            fail .Config { message: "--format deb is only supported for Linux targets" }
+        }
+        return .Deb
+    }
+    if raw == "app" {
+        if !(os is .MacOs) {
+            fail .Config { message: "--format app is only supported for macOS targets" }
+        }
+        return .MacApp
+    }
+    if raw == "zip" {
+        return .Zip
+    }
+    fail .Config { message: "unknown bundle format `${raw}` (expected auto, dir, tar, deb, app, or zip)" }
+}
+
+/// Renders XML-escaped macOS `Contents/Info.plist`.
+pub fn render_macos_plist(info: view MacOsBundleInfo) -> str fails { vasa.core.Error } {
+    let icon_entry = if info.has_icon {
+        "  <key>CFBundleIconFile</key>\n  <string>${xml_escape(info.app_name)?}</string>\n"
+    } else {
+        ""
+    }
+    "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n<plist version=\"1.0\">\n<dict>\n  <key>CFBundleName</key>\n  <string>${xml_escape(info.app_name)?}</string>\n  <key>CFBundleDisplayName</key>\n  <string>${xml_escape(info.app_name)?}</string>\n  <key>CFBundleIdentifier</key>\n  <string>${xml_escape(info.bundle_id)?}</string>\n  <key>CFBundleVersion</key>\n  <string>${xml_escape(info.version)?}</string>\n  <key>CFBundleShortVersionString</key>\n  <string>${xml_escape(info.version)?}</string>\n  <key>CFBundlePackageType</key>\n  <string>APPL</string>\n  <key>CFBundleExecutable</key>\n  <string>${xml_escape(info.executable)?}</string>\n  <key>LSMinimumSystemVersion</key>\n  <string>13.0</string>\n  <key>NSHighResolutionCapable</key>\n  <true/>\n${icon_entry}</dict>\n</plist>\n"
+}
+
+/// Renders an XDG `.desktop` entry for Linux AppDir / `.deb` staging.
+pub fn render_linux_desktop(app_name: str, exec_name: str, has_icon: bool) -> str fails { vasa.core.Error } {
+    let clean_name = single_line_clean(app_name)?
+    let clean_exec = single_line_clean(exec_name)?.replace("%", "%%")
+    let icon_line = if has_icon { "Icon=${clean_name}\n" } else { "" }
+    "[Desktop Entry]\nType=Application\nName=${clean_name}\nExec=\"${clean_exec}\"\n${icon_line}Categories=Utility;\nTerminal=false\n"
+}
+
+/// Validates and normalizes a Debian package version (`^[0-9][A-Za-z0-9.+~:-]*$`).
+pub fn deb_package_version(raw: str) -> str fails { vasa.core.Error } {
+    let clean = single_line_clean(raw)?.trim().replace("_", "-")
+    let trimmed = if clean.starts_with("v") || clean.starts_with("V") {
+        "${clean[1..clean.len()]}"
+    } else {
+        clean
+    }
+    if trimmed.is_empty() || trimmed.byte(0) < '0' || trimmed.byte(0) > '9' {
+        fail .Config { message: "Debian version `${raw}` must start with a digit (e.g. `0.1.0`)" }
+    }
+    trimmed
+}
+
+/// Renders Debian `DEBIAN/control` metadata.
+pub fn render_deb_control(pkg_name: str, version: str, arch: str) -> str fails { vasa.core.Error } {
+    let clean_pkg = deb_package_slug(pkg_name)
+    let clean_ver = deb_package_version(version)?
+    "Package: ${clean_pkg}\nVersion: ${clean_ver}\nSection: utils\nPriority: optional\nArchitecture: ${arch}\nMaintainer: Vasa Packager <noreply@example.com>\nDescription: ${clean_pkg} built with Vasa + Blood\n"
+}
+
+priv fn default_arch_label(os: BundleOs, target: Option<str>) -> str {
+    if target is .Some(t) {
+        let lower = vasa.core.ascii_lower(t)
+        if lower.contains("aarch64") || lower.contains("arm64") {
+            return "arm64"
+        }
+        if lower.contains("x86_64") {
+            return if os is .Linux { "amd64" } else { "x64" }
+        }
+    }
+    match std.os.host_arch_raw() {
+        .Some(.Aarch64) => if os is .MacOs { "universal" } else { "arm64" }
+        .Some(.X86_64) => match os {
+            .Linux => "amd64"
+            .Windows => "x64"
+            .MacOs => "universal"
+        }
+        .None => match os {
+            .Linux => "amd64"
+            .Windows => "x64"
+            .MacOs => "universal"
+        }
+    }
+}
+
+pub fn resolve_build_spec(args: BuildArgs, meta: PackageMeta) -> ResolvedBuildSpec fails { vasa.core.Error } {
+    let entry = match args.entry {
+        .Some(e) => e.trim()
+        .None => if !meta.entry.is_empty() {
+            meta.entry.clone()
+        } else if !meta.name.is_empty() {
+            "${meta.name}.main"
+        } else {
+            ""
+        }
+    }
+    if entry.is_empty() {
+        fail .Config { message: "missing build entry (pass `<ENTRY>` or declare `entry:` in package.blood)" }
+    }
+    let derived_name = if !meta.name.is_empty() {
+        meta.name.clone()
+    } else {
+        let segs = entry.split(".")
+        if segs.len() > 0 && !segs[0].is_empty() { segs[0].clone() } else { "vasa_app" }
+    }
+    let app_name = (args.app_name ?? derived_name).trim()
+    validate_safe_ident("app name", app_name)?
+
+    let version = (args.bundle_version ?? (if !meta.version.is_empty() { meta.version } else { "0.1.0" })).trim()
+    validate_safe_ident("bundle version", version)?
+
+    let pkg_slug = deb_package_slug(app_name)
+    let bundle_id = (args.bundle_id ?? "com.vasa.${pkg_slug}").trim()
+    validate_safe_ident("bundle id", bundle_id)?
+
+    let bundle_os = detect_bundle_os(args.target)?
+    let format = resolve_bundle_format(args.format, bundle_os)?
+    let flavor = std.path.host_flavor()
+    let out_dir = std.path.normalize_in(flavor, args.out_dir)
+
+    let (stage_dir, bin_path, artifact_path) = match bundle_os {
+        .MacOs => {
+            let app_bundle = std.path.join_in(flavor, out_dir, "${app_name}.app")
+            let macos_bin = std.path.join_in(flavor, app_bundle, "Contents/MacOS/${app_name}")
+            let art = match format {
+                .TarGz => std.path.join_in(flavor, out_dir, "${app_name}-${version}-macos.tar.gz")
+                .Zip => std.path.join_in(flavor, out_dir, "${app_name}-${version}-macos.zip")
+                .MacApp | .Dir | .Deb => app_bundle.clone()
+            }
+            (app_bundle, macos_bin, art)
+        }
+        .Windows => {
+            let win_dir = std.path.join_in(flavor, out_dir, app_name)
+            let win_bin = std.path.join_in(flavor, win_dir, "${app_name}.exe")
+            let art = match format {
+                .Zip => std.path.join_in(flavor, out_dir, "${app_name}-${version}-windows.zip")
+                .TarGz => std.path.join_in(flavor, out_dir, "${app_name}-${version}-windows.tar.gz")
+                .Dir | .MacApp | .Deb => win_dir.clone()
+            }
+            (win_dir, win_bin, art)
+        }
+        .Linux => {
+            if format is .Deb {
+                let deb_root = std.path.join_in(flavor, out_dir, "${pkg_slug}_${version}")
+                let deb_bin = std.path.join_in(flavor, deb_root, "usr/bin/${app_name}")
+                let deb_file = std.path.join_in(flavor, out_dir, "${pkg_slug}_${version}_${default_arch_label(.Linux, args.target)}.deb")
+                (deb_root, deb_bin, deb_file)
+            } else {
+                let appdir = std.path.join_in(flavor, out_dir, "${app_name}.AppDir")
+                let lbin = std.path.join_in(flavor, appdir, "usr/bin/${app_name}")
+                let art = match format {
+                    .TarGz => std.path.join_in(flavor, out_dir, "${app_name}-${version}-linux-${default_arch_label(.Linux, args.target)}.tar.gz")
+                    .Zip => std.path.join_in(flavor, out_dir, "${app_name}-${version}-linux.zip")
+                    .Dir | .Deb | .MacApp => appdir.clone()
+                }
+                (appdir, lbin, art)
+            }
+        }
+    }
+
+    ResolvedBuildSpec {
+        entry,
+        app_name,
+        version,
+        bundle_id,
+        bundle_os,
+        format,
+        stage_dir,
+        bin_path,
+        artifact_path,
+    }
+}
+
+priv fn run_cmd_in(program: str, cwd: str, move args: Vec<str>, label: str) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    let cmd = std.sys.command(program)
+    if !cwd.is_empty() {
+        cmd.cwd = cwd.clone()
+    }
+    for a in args {
+        std.sys.arg(mut cmd, a)
+    }
+    let out = std.sys.Process.run_status(cmd) catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("vasa build: failed running `${label}`: ${kind}")
+            return false
+        }
+    }
+    let ok = match out.status {
+        .Code { code } => code == 0u8
+        _ => false
+    }
+    if !ok {
+        if !out.stderr.is_empty() {
+            std.sys.Stdio.eprintln(out.stderr)
+        } else if !out.stdout.is_empty() {
+            std.sys.Stdio.eprintln(out.stdout)
+        }
+    }
+    ok
+}
+
+priv fn run_cmd_checked(program: str, move args: Vec<str>, label: str) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    run_cmd_in(program, "", move args, label)
+}
+
+priv fn copy_required_optional_file(
+    src_opt: Option<str>,
+    dst: str,
+    label: str,
+    expected_ext: str,
+) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let .Some(src) = src_opt else { return true }
+    if src.is_empty() {
+        std.sys.Stdio.eprintln("vasa build: ${label} path cannot be empty")
+        return false
+    }
+    if !(std.sys.Fs.exists(src) ?? false) {
+        std.sys.Stdio.eprintln("vasa build: ${label} file not found: `${src}`")
+        return false
+    }
+    if !expected_ext.is_empty() {
+        let ext_raw = std.path.extension_view_in(std.path.host_flavor(), src)
+        let ext = match ext_raw {
+            .Some(v) => vasa.core.ascii_lower("${v}")
+            .None => ""
+        }
+        if ext != expected_ext {
+            std.sys.Stdio.eprintln("vasa build: ${label} `${src}` must have `.${expected_ext}` extension")
+            return false
+        }
+    }
+    let flavor = std.path.host_flavor()
+    if (try std.path.parent_in(flavor, dst)).ok() is .Some(parent) {
+        if !parent.is_empty() {
+            std.sys.Fs.make_dir_all(parent) catch {
+                std.sys.IoError { kind, path } => {
+                    std.sys.Stdio.eprintln("vasa build: failed creating `${path}`: ${kind}")
+                    return false
+                }
+            }
+        }
+    }
+    let bytes = std.sys.Fs.read(src) catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("vasa build: failed reading ${label} `${path}`: ${kind}")
+            return false
+        }
+    }
+    std.sys.Fs.write(dst, bytes) catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("vasa build: failed writing ${label} `${path}`: ${kind}")
+            return false
+        }
+    }
+    true
+}
+
+priv fn stage_bundle_files(
+    spec: view ResolvedBuildSpec,
+    args: view BuildArgs,
+) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let has_icon = args.icon is .Some(_)
+    let flavor = std.path.host_flavor()
+    let bin_parent = std.path.parent_in(flavor, spec.bin_path) catch { std.NotFound => spec.stage_dir.clone() }
+    std.sys.Fs.make_dir_all(bin_parent) catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Stdio.eprintln("vasa build: failed creating `${path}`: ${kind}")
+            return false
+        }
+    }
+
+    match spec.bundle_os {
+        .MacOs => {
+            let res_dir = std.path.join_in(flavor, spec.stage_dir, "Contents/Resources")
+            std.sys.Fs.make_dir_all(res_dir) catch {
+                std.sys.IoError { kind, path } => {
+                    std.sys.Stdio.eprintln("vasa build: failed creating `${path}`: ${kind}")
+                    return false
+                }
+            }
+            let plist_path = std.path.join_in(flavor, spec.stage_dir, "Contents/Info.plist")
+            let plist = render_macos_plist(MacOsBundleInfo {
+                app_name: spec.app_name.clone(),
+                bundle_id: spec.bundle_id.clone(),
+                version: spec.version.clone(),
+                executable: spec.app_name.clone(),
+                has_icon,
+            }) catch {
+                err => {
+                    std.sys.Stdio.eprintln("vasa build: ${vasa.core.Error.describe(err)}")
+                    return false
+                }
+            }
+            if !write_generated_file(plist_path, plist) {
+                return false
+            }
+            if !copy_required_optional_file(args.icon, std.path.join_in(flavor, res_dir, "${spec.app_name}.icns"), "icon", "icns") {
+                return false
+            }
+        }
+        .Linux => {
+            if spec.format is .Deb {
+                let ctrl_path = std.path.join_in(flavor, spec.stage_dir, "DEBIAN/control")
+                let desktop_path = std.path.join_in(flavor, spec.stage_dir, "usr/share/applications/${spec.app_name}.desktop")
+                let arch = default_arch_label(.Linux, args.target)
+                let ctrl = render_deb_control(spec.app_name, spec.version, arch) catch {
+                    err => {
+                        std.sys.Stdio.eprintln("vasa build: ${vasa.core.Error.describe(err)}")
+                        return false
+                    }
+                }
+                let desktop = render_linux_desktop(spec.app_name, "/usr/bin/${spec.app_name}", has_icon) catch {
+                    err => {
+                        std.sys.Stdio.eprintln("vasa build: ${vasa.core.Error.describe(err)}")
+                        return false
+                    }
+                }
+                if !write_generated_file(ctrl_path, ctrl) || !write_generated_file(desktop_path, desktop) {
+                    return false
+                }
+                if !copy_required_optional_file(args.icon, std.path.join_in(flavor, spec.stage_dir, "usr/share/pixmaps/${spec.app_name}.png"), "icon", "png") {
+                    return false
+                }
+            } else {
+                let desktop_path = std.path.join_in(flavor, spec.stage_dir, "usr/share/applications/${spec.app_name}.desktop")
+                let root_desktop = std.path.join_in(flavor, spec.stage_dir, "${spec.app_name}.desktop")
+                let apprun_path = std.path.join_in(flavor, spec.stage_dir, "AppRun")
+                let desktop = render_linux_desktop(spec.app_name, spec.app_name, has_icon) catch {
+                    err => {
+                        std.sys.Stdio.eprintln("vasa build: ${vasa.core.Error.describe(err)}")
+                        return false
+                    }
+                }
+                let apprun = "#!/bin/sh\nHERE=\"$$(dirname \"$$(readlink -f \"$$0\")\")\"\nexec \"$$HERE/usr/bin/${spec.app_name}\" \"$$@\"\n"
+                if !write_generated_file(desktop_path, desktop)
+                    || !write_generated_file(root_desktop, desktop)
+                    || !write_generated_file(apprun_path, apprun) {
+                    return false
+                }
+                if !copy_required_optional_file(args.icon, std.path.join_in(flavor, spec.stage_dir, "${spec.app_name}.png"), "icon", "png") {
+                    return false
+                }
+            }
+        }
+        .Windows => {
+            if !copy_required_optional_file(args.icon, std.path.join_in(flavor, spec.stage_dir, "${spec.app_name}.ico"), "icon", "ico") {
+                return false
+            }
+            if !copy_required_optional_file(args.webview2_loader, std.path.join_in(flavor, spec.stage_dir, "WebView2Loader.dll"), "WebView2Loader", "dll") {
+                return false
+            }
+        }
+    }
+    true
+}
+
+pub fn run_build(args: BuildArgs) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if !args.no_gen && (std.sys.Fs.exists(args.src_dir) ?? false) {
+        let gen_rc = execute_gen(
+            GenArgs {
+                src_dir: args.src_dir.clone(),
+                ui_dir: args.ui_dir.clone(),
+                module_ns: .None,
+                assets_out: .None,
+                js_out: .None,
+                dts_out: .None,
+            },
+            true,
+        )
+        if gen_rc != 0u8 {
+            return gen_rc
+        }
+    }
+
+    let meta = read_package_meta(args.manifest_path) catch {
+        err => {
+            std.sys.Stdio.eprintln("vasa build: ${vasa.core.Error.describe(err)}")
+            return 1u8
+        }
+    }
+    let spec = resolve_build_spec(args, meta) catch {
+        err => {
+            std.sys.Stdio.eprintln("vasa build: ${vasa.core.Error.describe(err)}")
+            return 1u8
+        }
+    }
+
+    if !stage_bundle_files(spec, args) {
+        return 1u8
+    }
+
+    if !args.dry_run {
+        let bargs: Vec<str> = ["build", spec.entry.clone(), "-o", spec.bin_path.clone()]
+        if args.dev {
+            bargs.push("--dev")
+        }
+        if args.target is .Some(t) {
+            bargs.push("--target")
+            bargs.push(t.clone())
+        }
+        if !run_cmd_checked("blood", move bargs, "blood build") {
+            return 1u8
+        }
+        if spec.bundle_os is .Linux {
+            if !(spec.format is .Deb) {
+                let apprun = std.path.join_in(std.path.host_flavor(), spec.stage_dir, "AppRun")
+                if !run_cmd_checked("chmod", move ["+x", apprun], "chmod") {
+                    return 1u8
+                }
+            }
+        }
+        let flavor = std.path.host_flavor()
+        let parent_dir = std.path.parent_in(flavor, spec.stage_dir) catch { std.NotFound => "." }
+        let leaf_dir = std.path.file_name_in(flavor, spec.stage_dir) catch { std.NotFound => spec.stage_dir.clone() }
+        match spec.format {
+            .TarGz => {
+                if !run_cmd_checked("tar", move ["-C", parent_dir, "-czf", spec.artifact_path.clone(), leaf_dir], "tar") {
+                    return 1u8
+                }
+            }
+            .Deb => {
+                if !run_cmd_checked("dpkg-deb", move ["--build", spec.stage_dir.clone(), spec.artifact_path.clone()], "dpkg-deb") {
+                    return 1u8
+                }
+            }
+            .Zip => {
+                if std.os.target() is .Windows {
+                    let s_lit = spec.stage_dir.replace("'", "''")
+                    let d_lit = spec.artifact_path.replace("'", "''")
+                    let ps = "Compress-Archive -Force -LiteralPath '${s_lit}' -DestinationPath '${d_lit}'"
+                    if !run_cmd_checked("powershell", move ["-NoProfile", "-Command", ps], "powershell") {
+                        return 1u8
+                    }
+                } else {
+                    let leaf_art = std.path.file_name_in(flavor, spec.artifact_path) catch { std.NotFound => spec.artifact_path.clone() }
+                    if !run_cmd_in("zip", parent_dir, move ["-rq", leaf_art, leaf_dir], "zip") {
+                        return 1u8
+                    }
+                }
+            }
+            .Dir | .MacApp => {}
+        }
+    }
+
+    let mode = if args.dry_run { " (dry-run staged)" } else { "" }
+    std.sys.Stdio.write_out("vasa build${mode}: ${spec.artifact_path}\n") catch {
+        std.sys.IoError { kind, .. } => {
+            std.sys.Stdio.eprintln("vasa build: failed writing stdout: ${kind}")
+            return 1u8
+        }
+    }
+    0u8
+}

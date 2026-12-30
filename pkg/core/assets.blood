@@ -16,7 +16,8 @@ pub struct AssetResponse {
 }
 
 /// Converts ASCII uppercase bytes in `s` to lowercase without failing on UTF-8 text.
-priv fn ascii_lower(s: str) -> str {
+/// ASCII-lowercases a UTF-8 string without allocating when empty.
+pub fn ascii_lower(s: str) -> str {
     let out = std.bytes.Bytes.with_capacity(s.len())
     let upper_a: u8 = 'A'
     let upper_z: u8 = 'Z'

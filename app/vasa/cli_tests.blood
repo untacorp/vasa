@@ -259,3 +259,125 @@ test "vasa gen scans @derive(vasa.core.Command) with idempotency, keywords, bloc
         assert dup_rc == 1u8
     }
 }
+
+test "vasa build resolves OS bundle layouts, escapes plist XML, and stages MemFs bundles cleanly" {
+    provide { std.sys.MemFs, std.sys.SystemProcess, std.sys.SystemStdio } {
+        let parsed = cli.parse_versioned<BuildArgs>(
+            "vasa build",
+            VERSION,
+            ["hello_vasa.main", "--bundle-version", "2.0.0", "--name", "MyApp", "--dry-run"],
+        )?
+        assert parsed.entry is .Some("hello_vasa.main")
+        assert parsed.bundle_version is .Some("2.0.0")
+        assert parsed.app_name is .Some("MyApp")
+        assert parsed.dry_run
+
+        let _ = run_new(NewArgs { dir: "pkg-app", app_name: .Some("My_App") })
+
+        let meta = read_package_meta("pkg-app/package.blood")?
+        assert meta.name == "My_App" && meta.version == "0.1.0" && meta.entry == "My_App.main"
+
+        let mac_plist = render_macos_plist(MacOsBundleInfo {
+            app_name: "My <App>",
+            bundle_id: "com.example.app&dev",
+            version: "1.2.3",
+            executable: "my_app",
+            has_icon: false,
+        })?
+        assert mac_plist.contains("My &lt;App&gt;")
+        assert mac_plist.contains("com.example.app&amp;dev")
+        assert !mac_plist.contains("CFBundleIconFile")
+
+        let linux_rc = run_build(BuildArgs {
+            manifest_path: "pkg-app/package.blood",
+            src_dir: "pkg-app/src",
+            ui_dir: "pkg-app/ui",
+            out_dir: "pkg-app/dist-linux",
+            target: .Some("x86_64-unknown-linux-gnu"),
+            dry_run: true,
+        })
+        assert linux_rc == 0u8
+        let desktop = std.sys.Fs.read_text("pkg-app/dist-linux/My_App.AppDir/usr/share/applications/My_App.desktop")?
+        let apprun = std.sys.Fs.read_text("pkg-app/dist-linux/My_App.AppDir/AppRun")?
+        assert desktop.contains("Name=My_App") && desktop.contains("Exec=\"My_App\"")
+        assert apprun.contains("usr/bin/My_App")
+
+        let deb_rc = run_build(BuildArgs {
+            manifest_path: "pkg-app/package.blood",
+            src_dir: "pkg-app/src",
+            ui_dir: "pkg-app/ui",
+            out_dir: "pkg-app/dist-deb",
+            format: .Some("deb"),
+            target: .Some("x86_64-unknown-linux-gnu"),
+            dry_run: true,
+        })
+        assert deb_rc == 0u8
+        let deb_ctrl = std.sys.Fs.read_text("pkg-app/dist-deb/my-app_0.1.0/DEBIAN/control")?
+        assert deb_ctrl.contains("Package: my-app") && deb_ctrl.contains("Architecture: amd64")
+
+        let mac_rc = run_build(BuildArgs {
+            manifest_path: "pkg-app/package.blood",
+            src_dir: "pkg-app/src",
+            ui_dir: "pkg-app/ui",
+            out_dir: "pkg-app/dist-mac",
+            target: .Some("aarch64-apple-darwin"),
+            bundle_id: .Some("dev.untacorp.myapp"),
+            dry_run: true,
+        })
+        assert mac_rc == 0u8
+        let plist = std.sys.Fs.read_text("pkg-app/dist-mac/My_App.app/Contents/Info.plist")?
+        assert plist.contains("<string>dev.untacorp.myapp</string>") && plist.contains("<string>My_App</string>")
+
+        std.sys.Fs.write("pkg-app/WebView2Loader.dll", [0x4du8, 0x5au8])?
+        let win_rc = run_build(BuildArgs {
+            manifest_path: "pkg-app/package.blood",
+            src_dir: "pkg-app/src",
+            ui_dir: "pkg-app/ui",
+            out_dir: "pkg-app/dist-win",
+            target: .Some("x86_64-pc-windows-msvc"),
+            webview2_loader: .Some("pkg-app/WebView2Loader.dll"),
+            dry_run: true,
+        })
+        assert win_rc == 0u8
+        assert (std.sys.Fs.exists("pkg-app/dist-win/My_App/WebView2Loader.dll") ?? false)
+
+        // Reject unsafe traversal / shell metacharacter / missing icon.
+        let bad_rc = run_build(BuildArgs {
+            manifest_path: "pkg-app/package.blood",
+            app_name: .Some("../evil"),
+            no_gen: true,
+            dry_run: true,
+        })
+        assert bad_rc == 1u8
+
+        let bad_shell = run_build(BuildArgs {
+            manifest_path: "pkg-app/package.blood",
+            app_name: .Some("bad\"name$$x"),
+            no_gen: true,
+            dry_run: true,
+        })
+        assert bad_shell == 1u8
+
+        let missing_icon = run_build(BuildArgs {
+            manifest_path: "pkg-app/package.blood",
+            icon: .Some("pkg-app/missing.png"),
+            no_gen: true,
+            dry_run: true,
+        })
+        assert missing_icon == 1u8
+
+        let dot_name = run_build(BuildArgs {
+            manifest_path: "pkg-app/package.blood",
+            app_name: .Some("."),
+            no_gen: true,
+            dry_run: true,
+        })
+        assert dot_name == 1u8
+
+        let desktop_pct = render_linux_desktop("100% App", "/usr/bin/app %u", false)?
+        assert desktop_pct.contains("Name=100% App") && desktop_pct.contains("Exec=\"/usr/bin/app %%u\"")
+
+        let deb_ok = render_deb_control("My_App", "v0.1.0_rc1", "amd64")?
+        assert deb_ok.contains("Version: 0.1.0-rc1")
+    }
+}

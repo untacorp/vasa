@@ -1,4 +1,4 @@
-/// CLI entrypoint for `vasa` (`vasa new`, `vasa doctor`, `vasa gen`, `vasa dev`).
+/// CLI entrypoint for `vasa` (`vasa new`, `vasa doctor`, `vasa gen`, `vasa dev`, `vasa build`).
 namespace vasa.cli
 
 pub const VERSION: str = "0.1.0"
@@ -10,7 +10,7 @@ pub const VERSION: str = "0.1.0"
     about: "Lightweight Tauri-style WebView desktop app framework for Blood",
 )
 pub struct RootArgs {
-    @cli.Command(positional: true, value_name: "COMMAND", help: "Subcommand: new | doctor | gen | dev")
+    @cli.Command(positional: true, value_name: "COMMAND", help: "Subcommand: new | doctor | gen | dev | build")
     pub command: str
 }
 
@@ -327,7 +327,7 @@ pub fn run_doctor(args: DoctorArgs) -> u8 needs { std.sys.Process, std.sys.Stdio
 }
 
 priv fn write_generated_file(path: str, content: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
-    if (try std.path.parent(path)).ok() is .Some(parent) {
+    if (try std.path.parent_in(std.path.host_flavor(), path)).ok() is .Some(parent) {
         if !parent.is_empty() {
             std.sys.Fs.make_dir_all(parent) catch {
                 std.sys.IoError { kind, path: err_path } => {
@@ -702,12 +702,20 @@ pub fn main() -> u8 {
             }
             return run_dev(parsed)
         }
+        if raw_args.len() > 0 && raw_args[0] == "build" {
+            let parsed = try {
+                cli.parse_versioned<BuildArgs>("vasa build", VERSION, tail_args(raw_args, 1))?
+            } catch {
+                u => return report_cli_usage(u, "")
+            }
+            return run_build(parsed)
+        }
         let parsed = try {
             cli.parse_versioned<RootArgs>("vasa", VERSION, raw_args)?
         } catch {
             u => return report_cli_usage(
                 u,
-                "Subcommands:\n  new <DIR> [--name PKG]     Scaffold a new Blood WebView desktop app\n  doctor [-q]                Check Blood and WebKitGTK/GTK3 host dependencies\n  gen [--src DIR] [--ui DIR] Generate embedded UI assets and JS/TS bindings\n  dev [--src DIR] [--ui DIR] Watch sources, run vasa gen, and restart app\n",
+                "Subcommands:\n  new <DIR> [--name PKG]     Scaffold a new Blood WebView desktop app\n  doctor [-q]                Check Blood and WebKitGTK/GTK3/macOS/Windows host dependencies\n  gen [--src DIR] [--ui DIR] Generate embedded UI assets and JS/TS bindings\n  dev [--src DIR] [--ui DIR] Watch sources, run vasa gen, and restart app\n  build [ENTRY] [--format]   Compile app binary and stage OS distribution bundle\n",
             )
         }
         std.sys.Stdio.eprintln("vasa: unknown subcommand `${parsed.command}` (try `vasa --help`)")

@@ -1,0 +1,82 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+env:
+  BLOOD_TOOLCHAIN_AUTO: "1"
+  BLOOD_CC: clang
+
+jobs:
+  build-release:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            target: linux-x86_64
+            ext: ""
+          - os: macos-15
+            target: macos-arm64
+            ext: ""
+
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y curl clang pkg-config libwebkit2gtk-4.1-dev libgtk-3-dev
+
+      - name: Install Blood 0.0.25
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/HEAD/tools/install/install.sh -o /tmp/install-blood.sh
+          sh /tmp/install-blood.sh
+          BLOOD_TOOLCHAIN=local "$HOME/.blood/bin/blood" toolchain install 0.0.25
+          BLOOD_TOOLCHAIN=local "$HOME/.blood/bin/blood" toolchain default 0.0.25
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Build and verify vasa CLI archive
+        run: |
+          blood check
+          blood test
+          TAG="${GITHUB_REF_NAME}"
+          PKG_DIR="vasa-${TAG}-${{ matrix.target }}"
+          mkdir -p "${PKG_DIR}"
+          blood build vasa.cli.main -o "${PKG_DIR}/vasa${{ matrix.ext }}"
+          cp LICENSE README.md CHANGELOG.md "${PKG_DIR}/"
+          tar -czf "${PKG_DIR}.tar.gz" "${PKG_DIR}"
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "${PKG_DIR}.tar.gz" > "${PKG_DIR}.tar.gz.sha256"
+          else
+            shasum -a 256 "${PKG_DIR}.tar.gz" > "${PKG_DIR}.tar.gz.sha256"
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: |
+            *.tar.gz
+            *.tar.gz.sha256
+
+  publish:
+    needs: build-release
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: artifacts/*
