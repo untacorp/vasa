@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Vasa Studio — Telemetry Inspector</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body class="inspector-body">
+  <header class="topbar compact">
+    <div class="brand">
+      <span class="badge">INSPECTOR</span>
+      <span class="title-static">Live Events &amp; Metrics</span>
+    </div>
+    <div class="toolbar">
+      <button id="btn-focus-main" class="btn secondary">Focus Main</button>
+      <button id="btn-clear-logs" class="btn secondary">Clear</button>
+    </div>
+  </header>
+
+  <section class="kpi-strip">
+    <div class="kpi"><span class="k">Chars</span><strong id="i-chars">0</strong></div>
+    <div class="kpi"><span class="k">Words</span><strong id="i-words">0</strong></div>
+    <div class="kpi"><span class="k">Lines</span><strong id="i-lines">0</strong></div>
+    <div class="kpi"><span class="k">Dirty</span><strong id="i-dirty">no</strong></div>
+  </section>
+
+  <section class="inspector-meta">
+    <div><span class="k">Doc:</span> <code id="i-title">Untitled.md</code></div>
+    <div><span class="k">Always on Top:</span> <code id="i-top">false</code></div>
+    <div><span class="k">Clipboard:</span> <code id="i-clip">(empty)</code></div>
+  </section>
+
+  <main class="log-pane">
+    <div class="log-header">
+      <span>@derive(vasa.core.Event) Stream</span>
+      <input id="log-filter" type="search" placeholder="Filter by kind or window..." aria-label="Filter telemetry logs">
+    </div>
+    <ul id="log-list" class="log-list"></ul>
+  </main>
+
+  <script type="module" src="/inspector.js"></script>
+</body>
+</html>

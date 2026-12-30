@@ -257,6 +257,63 @@ test "vasa gen scans @derive(vasa.core.Command) with idempotency, keywords, bloc
             dts_out: .Some(""),
         })
         assert dup_rc == 1u8
+
+        // Typed @derive(std.Json, vasa.core.Event) emits VasaEventMap, onEvent/onceEvent, and per-event wrappers.
+        std.sys.Fs.make_dir_all("ev/src")?
+        std.sys.Fs.make_dir_all("ev/ui")?
+        std.sys.write_text("ev/ui/index.html", "<h1>ev</h1>")?
+        std.sys.write_text(
+            "ev/src/events.blood",
+            "namespace ev\n/// Emitted on save.\n@derive(std.Json, vasa.core.Event)\npub struct SaveEvent {\n    pub path: str\n}\n@derive(vasa.core.Api)\npub service EvApi {\n    fn ok() -> str;\n}\n",
+        )?
+        let ev_rc = run_gen(GenArgs {
+            src_dir: "ev/src",
+            ui_dir: "ev/ui",
+            module_ns: .Some("ev"),
+            assets_out: .Some("ev/src/vasa_assets.blood"),
+            js_out: .Some("ev/ui/vasa_api.js"),
+            dts_out: .Some("ev/ui/vasa_api.d.ts"),
+        })
+        assert ev_rc == 0u8
+        let ev_dts = std.sys.Fs.read_text("ev/ui/vasa_api.d.ts")?
+        let ev_js = std.sys.Fs.read_text("ev/ui/vasa_api.js")?
+        assert ev_dts.contains("export interface VasaEventMap {\n  SaveEvent: SaveEvent;\n}")
+        assert ev_dts.contains("export function onSaveEvent(cb: (detail: SaveEvent) => void): UnlistenFn;")
+        assert ev_dts.contains("export function onceSaveEvent(cb: (detail: SaveEvent) => void): UnlistenFn;")
+        assert ev_js.contains("export function onEvent(event, cb)")
+        assert ev_js.contains("export function onSaveEvent(cb) {\n  return onEvent(\"SaveEvent\", cb);\n}")
+
+        // @derive(vasa.core.Event) without std.Json must fail clearly.
+        std.sys.Fs.make_dir_all("bad_ev/src")?
+        std.sys.write_text(
+            "bad_ev/src/bad.blood",
+            "namespace bad_ev\n@derive(vasa.core.Event)\npub struct Broken { pub x: i32 }\n",
+        )?
+        let bad_ev_rc = run_gen(GenArgs {
+            src_dir: "bad_ev/src",
+            ui_dir: "ev/ui",
+            module_ns: .None,
+            assets_out: .Some(""),
+            js_out: .Some(""),
+            dts_out: .Some(""),
+        })
+        assert bad_ev_rc == 1u8
+
+        // Cross-event wrapper collision (`Save` -> `onceSave` vs `ceSave` -> `onceSave` / `onceceSave`, Wait: `Foo` -> `onceFoo` vs `ceFoo`!) and unit struct non-hang.
+        std.sys.Fs.make_dir_all("unit_ev/src")?
+        std.sys.write_text(
+            "unit_ev/src/unit.blood",
+            "namespace unit_ev\n@derive(std.Json)\npub struct Marker;\n@derive(vasa.core.Api)\npub service UApi { fn ok() -> str; }\n",
+        )?
+        let unit_rc = run_gen(GenArgs {
+            src_dir: "unit_ev/src",
+            ui_dir: "ev/ui",
+            module_ns: .None,
+            assets_out: .Some(""),
+            js_out: .Some(""),
+            dts_out: .Some(""),
+        })
+        assert unit_rc == 0u8
     }
 }
 

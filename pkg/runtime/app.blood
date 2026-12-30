@@ -289,6 +289,83 @@ pub fn AppLoop.emit_json(
     emit_json(app.require_handle(window_id)?, event_name, raw_json)?
 }
 
+/// Returns a snapshot of currently active `WindowId`s managed by this event loop.
+pub fn AppLoop.window_ids(app: AppLoop) -> Vec<vasa.core.WindowId> {
+    let ids: Vec<vasa.core.WindowId> = []
+    if !app.closed {
+        for k in app.windows.keys_view() {
+            ids.push(vasa.core.WindowId { raw: k })
+        }
+    }
+    ids
+}
+
+priv fn broadcast_script_to_windows(
+    app: AppLoop,
+    expected_origin: str,
+    script: str,
+) needs { WebViewHost } fails { vasa.core.Error } {
+    let first_err: Option<vasa.core.Error> = .None
+    for slot in app.windows.values_view() {
+        WebViewHost.eval_js_for_nav(slot.handle, 0u64, expected_origin, script) catch {
+            err => {
+                if first_err is .None {
+                    first_err = .Some(err)
+                }
+            }
+        }
+    }
+    if first_err is .Some(err) {
+        fail err
+    }
+}
+
+/// Broadcasts a string event safely to every active window whose active page matches `expected_origin`.
+pub fn AppLoop.broadcast_event_for_origin(
+    app: AppLoop,
+    expected_origin: str,
+    event_name: str,
+    payload: str,
+) needs { WebViewHost } fails { vasa.core.Error } {
+    if app.closed {
+        fail .Platform { message: "event loop has already been closed" }
+    }
+    let script = vasa.core.render_emit_script(event_name, payload)
+    broadcast_script_to_windows(app, expected_origin, script)?
+}
+
+/// Broadcasts a string event safely to every active `vasa://localhost` window.
+pub fn AppLoop.broadcast_event(
+    app: AppLoop,
+    event_name: str,
+    payload: str,
+) needs { WebViewHost } fails { vasa.core.Error } {
+    app.broadcast_event_for_origin("vasa://localhost", event_name, payload)?
+}
+
+/// Validates `raw_json` once and broadcasts the parsed event payload to every active window on `expected_origin`.
+pub fn AppLoop.broadcast_json_for_origin(
+    app: AppLoop,
+    expected_origin: str,
+    event_name: str,
+    raw_json: str,
+) needs { WebViewHost } fails { vasa.core.Error } {
+    if app.closed {
+        fail .Platform { message: "event loop has already been closed" }
+    }
+    let script = vasa.core.render_emit_json_script(event_name, raw_json)?
+    broadcast_script_to_windows(app, expected_origin, script)?
+}
+
+/// Validates `raw_json` once and broadcasts the parsed event payload to every active `vasa://localhost` window.
+pub fn AppLoop.broadcast_json(
+    app: AppLoop,
+    event_name: str,
+    raw_json: str,
+) needs { WebViewHost } fails { vasa.core.Error } {
+    app.broadcast_json_for_origin("vasa://localhost", event_name, raw_json)?
+}
+
 /// Closes a specific open window; triggers a `WindowEvent.Destroyed` notification on `next_event`.
 pub fn AppLoop.close_window(mut app: AppLoop, window_id: vasa.core.WindowId) needs { WebViewHost } {
     if app.closed {

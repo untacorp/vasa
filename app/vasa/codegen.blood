@@ -21,10 +21,16 @@ pub struct CommandDecl {
     pub return_ty: str
 }
 
+pub struct EventDecl {
+    pub name: str
+    pub doc: str
+}
+
 pub struct ScanResult {
     pub first_namespace: Option<str>
     pub structs: Vec<StructDecl>
     pub commands: Vec<CommandDecl>
+    pub events: Vec<EventDecl> = []
 }
 
 pub struct AssetFile {
@@ -510,14 +516,18 @@ priv fn scan_source_into(source: str, mut result: ScanResult) fails { vasa.core.
     let has_cmd_derive = false
     let has_api_derive = false
     let has_json_derive = false
+    let has_event_derive = false
     let in_derive = false
     let derive_buf = ""
+    let attr_paren_depth: i64 = 0
     let in_block_str = false
 
     let in_struct = false
     let pending_struct = false
     let cur_struct_name = ""
     let cur_struct_json = false
+    let cur_struct_event = false
+    let cur_struct_doc = ""
     let cur_fields: Vec<StructFieldDecl> = []
 
     let pending_service = false
@@ -578,6 +588,9 @@ priv fn scan_source_into(source: str, mut result: ScanResult) fails { vasa.core.
                         }
                         if derive_has_trait(derive_buf, "Json", "std.Json") {
                             has_json_derive = true
+                        }
+                        if derive_has_trait(derive_buf, "Event", "vasa.core.Event") {
+                            has_event_derive = true
                         }
                         derive_buf = ""
                         rest = slice_trimmed(rest, close_idx + 1, rest.len())
@@ -729,12 +742,45 @@ priv fn scan_source_into(source: str, mut result: ScanResult) fails { vasa.core.
                 continue
             }
 
+            if attr_paren_depth > 0 {
+                for ch_idx in 0..rest.len() {
+                    let b = rest.byte(ch_idx)
+                    if b == '(' {
+                        attr_paren_depth += 1
+                    } else if b == ')' {
+                        attr_paren_depth -= 1
+                        if attr_paren_depth == 0 {
+                            rest = slice_trimmed(rest, ch_idx + 1, rest.len())
+                            break
+                        }
+                    }
+                }
+                if attr_paren_depth > 0 {
+                    rest = ""
+                }
+                continue
+            }
+
             if pending_struct {
-                match find_first_char_idx(rest, '{') {
-                    .Some(open_idx) => {
-                        pending_struct = false
-                        in_struct = true
-                        rest = slice_trimmed(rest, open_idx + 1, rest.len())
+                match find_first_token3(rest, ';', '(', '{') {
+                    .Some(tok_idx) => {
+                        let ch = rest.byte(tok_idx)
+                        if ch == '{' {
+                            pending_struct = false
+                            in_struct = true
+                            rest = slice_trimmed(rest, tok_idx + 1, rest.len())
+                        } else {
+                            if cur_struct_event {
+                                fail .Platform { message: "@derive(vasa.core.Event) struct `${cur_struct_name}` must be a braced record struct" }
+                            }
+                            pending_struct = false
+                            cur_struct_name = ""
+                            cur_struct_doc = ""
+                            cur_struct_event = false
+                            cur_fields = []
+                            doc_buf.clear()
+                            rest = ""
+                        }
                     }
                     .None => rest = ""
                 }
@@ -772,14 +818,23 @@ priv fn scan_source_into(source: str, mut result: ScanResult) fails { vasa.core.
                 match close_opt {
                     .Some(close_idx) => {
                         result.structs.push(StructDecl {
-                            name: cur_struct_name,
+                            name: cur_struct_name.clone(),
                             is_json: cur_struct_json,
                             fields: cur_fields,
                         })
+                        if cur_struct_event {
+                            result.events.push(EventDecl {
+                                name: cur_struct_name.clone(),
+                                doc: cur_struct_doc.clone(),
+                            })
+                        }
                         cur_struct_name = ""
+                        cur_struct_doc = ""
+                        cur_struct_event = false
                         cur_fields = []
                         in_struct = false
                         has_json_derive = false
+                        has_event_derive = false
                         doc_buf.clear()
                         rest = slice_trimmed(rest, close_idx + 1, rest.len())
                     }
@@ -822,6 +877,9 @@ priv fn scan_source_into(source: str, mut result: ScanResult) fails { vasa.core.
                         if derive_has_trait(d_seg, "Json", "std.Json") {
                             has_json_derive = true
                         }
+                        if derive_has_trait(d_seg, "Event", "vasa.core.Event") {
+                            has_event_derive = true
+                        }
                         rest = slice_trimmed(rest, close_idx + 1, rest.len())
                     }
                     .None => {
@@ -833,6 +891,20 @@ priv fn scan_source_into(source: str, mut result: ScanResult) fails { vasa.core.
                 continue
             }
             if rest.starts_with("@") {
+                let bal: i64 = 0
+                let seen_open = false
+                for ch_idx in 0..rest.len() {
+                    let b = rest.byte(ch_idx)
+                    if b == '(' {
+                        bal += 1
+                        seen_open = true
+                    } else if b == ')' && bal > 0 {
+                        bal -= 1
+                    }
+                }
+                if seen_open && bal > 0 {
+                    attr_paren_depth = bal
+                }
                 rest = ""
                 continue
             }
@@ -843,6 +915,7 @@ priv fn scan_source_into(source: str, mut result: ScanResult) fails { vasa.core.
                 has_api_derive = false
                 has_cmd_derive = false
                 has_json_derive = false
+                has_event_derive = false
                 doc_buf.clear()
                 if api_derived {
                     match find_first_char_idx(rest, '{') {
@@ -864,19 +937,44 @@ priv fn scan_source_into(source: str, mut result: ScanResult) fails { vasa.core.
 
             if no_vis.starts_with("struct ") {
                 let after_s: view str = no_vis[7..no_vis.len()]
-                let sname = normalize_blood_ident(extract_leading_ident("${after_s}"))
+                let after_trim = "${after_s.trim()}"
+                let sname = normalize_blood_ident(extract_leading_ident(after_trim))
+                let generic_struct = (try after_trim.find("<")).ok() is .Some(lt_idx)
+                    && ((try after_trim.find("{")).ok().map_or(true) { move b_idx => lt_idx < b_idx })
                 let json_derived = has_json_derive
+                let event_derived = has_event_derive
                 has_json_derive = false
+                has_event_derive = false
                 has_cmd_derive = false
                 has_api_derive = false
+                if event_derived && generic_struct && !sname.is_empty() {
+                    fail .Platform { message: "@derive(vasa.core.Event) struct `${sname}` cannot be generic" }
+                }
+                if event_derived && !json_derived && !sname.is_empty() {
+                    fail .Platform { message: "@derive(vasa.core.Event) struct `${sname}` must also derive `std.Json`" }
+                }
+                let semi_or_paren = find_first_token3(rest, ';', '(', '{')
                 if !sname.is_empty() && json_derived {
                     cur_struct_name = sname
                     cur_struct_json = true
+                    cur_struct_event = event_derived
+                    cur_struct_doc = std.text.join(doc_buf, " ")
                     cur_fields = []
-                    match find_first_char_idx(rest, '{') {
-                        .Some(open_idx) => {
-                            in_struct = true
-                            rest = slice_trimmed(rest, open_idx + 1, rest.len())
+                    match semi_or_paren {
+                        .Some(tok_idx) => {
+                            if rest.byte(tok_idx) == '{' {
+                                in_struct = true
+                                rest = slice_trimmed(rest, tok_idx + 1, rest.len())
+                            } else {
+                                if event_derived {
+                                    fail .Platform { message: "@derive(vasa.core.Event) struct `${cur_struct_name}` must be a braced record struct" }
+                                }
+                                cur_struct_name = ""
+                                cur_struct_doc = ""
+                                cur_struct_event = false
+                                doc_buf.clear()
+                                rest = ""
+                            }
                         }
                         .None => {
                             pending_struct = true
@@ -895,6 +993,7 @@ priv fn scan_source_into(source: str, mut result: ScanResult) fails { vasa.core.
                 has_cmd_derive = false
                 has_api_derive = false
                 has_json_derive = false
+                has_event_derive = false
                 let doc = std.text.join(doc_buf, " ")
                 doc_buf.clear()
                 if cmd_derived {
@@ -920,6 +1019,7 @@ priv fn scan_source_into(source: str, mut result: ScanResult) fails { vasa.core.
             has_cmd_derive = false
             has_api_derive = false
             has_json_derive = false
+            has_event_derive = false
             doc_buf.clear()
             rest = ""
         }
@@ -1024,11 +1124,52 @@ pub fn scan_commands_excluding(src_dir: str, excluded_file: str) -> ScanResult n
         scan_source_into(content, mut result)?
     }
     let seen_names: Vec<str> = []
+    let seen_js_fns: Vec<str> = ["requireBridge"]
+    if result.events.len() > 0 {
+        seen_js_fns.push("requireEventsBridge")
+        seen_js_fns.push("onEvent")
+        seen_js_fns.push("onceEvent")
+    }
     for cmd in result.commands {
         if seen_names.contains(cmd.name) {
             fail .Platform { message: "duplicate IPC command `${cmd.name}` across generated sources" }
         }
+        let fn_js = safe_js_ident(cmd.name)
+        if seen_js_fns.contains(fn_js) {
+            fail .Platform { message: "IPC command `${cmd.name}` generates conflicting JS identifier `${fn_js}`" }
+        }
         seen_names.push(cmd.name.clone())
+        seen_js_fns.push(fn_js)
+    }
+    let seen_structs: Vec<str> = []
+    for st in result.structs {
+        if seen_structs.contains(st.name) {
+            fail .Platform { message: "duplicate `@derive(std.Json)` struct `${st.name}` across generated sources" }
+        }
+        if safe_js_ident(st.name) != st.name {
+            fail .Platform { message: "`@derive(std.Json)` struct name `${st.name}` is a reserved JS/TS keyword" }
+        }
+        if result.events.len() > 0 && (st.name == "VasaEventMap" || st.name == "UnlistenFn") {
+            fail .Platform { message: "struct name `${st.name}` conflicts with generated typed event definitions" }
+        }
+        seen_structs.push(st.name.clone())
+    }
+    let seen_events: Vec<str> = []
+    for ev in result.events {
+        if seen_events.contains(ev.name) {
+            fail .Platform { message: "duplicate IPC event `${ev.name}` across generated sources" }
+        }
+        if safe_js_ident(ev.name) != ev.name || ev.name == "Event" {
+            fail .Platform { message: "event name `${ev.name}` is reserved or invalid in JS/TS wrappers" }
+        }
+        let on_name = "on${ev.name}"
+        let once_name = "once${ev.name}"
+        if seen_js_fns.contains(on_name) || seen_js_fns.contains(once_name) {
+            fail .Platform { message: "event wrapper name for `${ev.name}` collides with another generated JS export" }
+        }
+        seen_events.push(ev.name.clone())
+        seen_js_fns.push(on_name)
+        seen_js_fns.push(once_name)
     }
     result
 }
@@ -1123,10 +1264,26 @@ pub fn render_ts_declarations(scan: view ScanResult) -> str {
         }
         out.push("export function ${fn_js}(${arg_sig}): Promise<${blood_type_to_ts(cmd.return_ty)}>;\n")
     }
+    if scan.events.len() > 0 {
+        out.push("\nexport interface VasaEventMap {\n")
+        for ev in scan.events {
+            out.push("  ${ev.name}: ${ev.name};\n")
+        }
+        out.push("}\n\nexport type UnlistenFn = () => void;\n\nexport function onEvent<K extends keyof VasaEventMap>(event: K, cb: (detail: VasaEventMap[K]) => void): UnlistenFn;\nexport function onceEvent<K extends keyof VasaEventMap>(event: K, cb: (detail: VasaEventMap[K]) => void): UnlistenFn;\n")
+        for ev in scan.events {
+            if !ev.doc.is_empty() {
+                let safe_doc = ev.doc.replace("*/", "* /")
+                out.push("/** ${safe_doc} */\n")
+            }
+            out.push("export function on${ev.name}(cb: (detail: ${ev.name}) => void): UnlistenFn;\n")
+            out.push("export function once${ev.name}(cb: (detail: ${ev.name}) => void): UnlistenFn;\n")
+        }
+    }
     out
 }
 
-/// Generates an ES module `.js` client calling `window.vasa.invoke(...)` for each scanned command.
+/// Generates an ES module `.js` client calling `window.vasa.invoke(...)` for each scanned command
+/// and typed `on<Event>` / `once<Event>` wrappers when `@derive(vasa.core.Event)` structs exist.
 pub fn render_js_client(scan: view ScanResult) -> str {
     let out = "// Code generated by `vasa gen`; DO NOT EDIT.\n\nfunction requireBridge() {\n  if (typeof window === \"undefined\" || !window.vasa || typeof window.vasa.invoke !== \"function\") {\n    throw new Error(\"window.vasa IPC bridge unavailable\");\n  }\n  return window.vasa;\n}\n\n"
     for cmd in scan.commands {
@@ -1159,6 +1316,17 @@ pub fn render_js_client(scan: view ScanResult) -> str {
             out.push("  const _vasaRaw = await requireBridge().invoke(\"${cmd.name}\", ${payload_expr});\n  return JSON.parse(_vasaRaw);\n")
         }
         out.push("}\n\n")
+    }
+    if scan.events.len() > 0 {
+        out.push("function requireEventsBridge() {\n  if (typeof window === \"undefined\" || !window.vasa || typeof window.vasa.on !== \"function\" || typeof window.vasa.once !== \"function\") {\n    throw new Error(\"window.vasa event bridge unavailable\");\n  }\n  return window.vasa;\n}\n\nexport function onEvent(event, cb) {\n  return requireEventsBridge().on(event, cb);\n}\n\nexport function onceEvent(event, cb) {\n  return requireEventsBridge().once(event, cb);\n}\n\n")
+        for ev in scan.events {
+            if !ev.doc.is_empty() {
+                let safe_doc = ev.doc.replace("*/", "* /")
+                out.push("/** ${safe_doc} */\n")
+            }
+            out.push("export function on${ev.name}(cb) {\n  return onEvent(\"${ev.name}\", cb);\n}\n\n")
+            out.push("export function once${ev.name}(cb) {\n  return onceEvent(\"${ev.name}\", cb);\n}\n\n")
+        }
     }
     out
 }

@@ -1,6 +1,6 @@
 # `vasa`
 
-Lightweight **Tauri-style WebView desktop app framework** for **Blood (`v0.0.25`)**, pairing native OS WebViews with a capability-checked Blood backend, compile-time `@derive(vasa.core.Api)` / `@derive(vasa.core.Command)` IPC wrappers, CLI asset/TS codegen (`vasa gen`), OS bundle staging (`vasa build`), and C ABI bindings verified by [`untacorp/blood-bindgen`](https://github.com/untacorp/blood-bindgen).
+Lightweight **Tauri-style WebView desktop app framework** for **Blood (`v0.0.25`)**, pairing native OS WebViews with a capability-checked Blood backend, compile-time `@derive(vasa.core.Api)` / `@derive(vasa.core.Command)` / `@derive(vasa.core.Event)` codegen, CLI asset/TS binding generation (`vasa gen`), OS bundle staging (`vasa build`), and C ABI bindings verified by [`untacorp/blood-bindgen`](https://github.com/untacorp/blood-bindgen).
 
 > [!NOTE]
 > `vasa` targets Linux (**GTK 3 + WebKit2GTK 4.1**), macOS (**Cocoa + `WKWebView`**), and Windows (**Win32 + Edge `WebView2`**) behind a single shared `vasa.runtime.WebViewHost` service contract.
@@ -9,13 +9,14 @@ Lightweight **Tauri-style WebView desktop app framework** for **Blood (`v0.0.25`
 
 Instead of bundling a separate browser engine like Electron, `vasa` attaches Blood logic directly to the host OS WebView using Blood's `service`/`layer` system and `std.meta` compile-time derivers:
 
-- [`pkg/core`](pkg/core/package.blood) (`vasa.core`, `caps: []`): Pure `WindowConfig`, `WindowId`, `WindowEvent`, `ControlFlow`, origin- and command-checked `CapabilityPolicy` ACLs, `@derive(vasa.core.Api)` (`service` -> `ApiRouter` layer) + `@derive(vasa.core.Command)` (`std.meta` derivers), `CommandRouter`, origin-gated top-frame JS runtime bridge (`init_script_for_origins` / `init_script_with_token`), strict path/origin guards (`sanitize_asset_path`, `sanitize_bundle_path`, `extract_origin`), and `vasa://` static asset router (`resolve_static_asset`).
-- [`pkg/runtime`](pkg/runtime/package.blood) (`vasa.runtime`, `caps: []`): Pure cross-platform `WebViewHost` service, `WindowHandle`, headless `WebViewHost.Fake` driver, multi-window `AppLoop`, dynamic window controls, `close_on_request`, and `run_app*` / `run_router*` / `run_api*` runners.
+- [`pkg/core`](pkg/core/package.blood) (`vasa.core`, `caps: []`): Pure `WindowConfig`, `WindowId`, `WindowEvent`, `ControlFlow`, native desktop contracts (`FileDialogOptions`, `FileFilter`, `app_data_dir`, `app_config_dir`), origin- and command-checked `CapabilityPolicy` ACLs, `@derive(vasa.core.Api)` / `@derive(vasa.core.Command)` / `@derive(vasa.core.Event)` derivers, `CommandRouter`, origin-gated top-frame JS runtime bridge (`init_script_for_origins` / `init_script_with_token`), strict path/origin guards (`sanitize_asset_path`, `sanitize_bundle_path`, `extract_origin`), and `vasa://` static asset router (`resolve_static_asset`).
+- [`pkg/runtime`](pkg/runtime/package.blood) (`vasa.runtime`, `caps: []`): Pure cross-platform `WebViewHost` service, `WindowHandle`, headless `WebViewHost.Fake` driver, multi-window `AppLoop` (`broadcast_event`, `broadcast_json`), native dialogs/clipboard/window controls, `close_on_request`, and `run_app*` / `run_router*` / `run_api*` runners.
 - [`pkg/webkit`](pkg/webkit/package.blood) (`vasa.webkit`): Linux GTK 3 + WebKit2GTK 4.1 backend (`GtkWebKit`, audited via `blood-bindgen check --strict` against `bridge.h` + system WebKit2GTK/GTK3 headers).
 - [`pkg/wkwebview`](pkg/wkwebview/package.blood) (`vasa.wkwebview`): macOS Cocoa + `WKWebView` backend (`WKWebView`, Objective-C ARC `bridge_macos.m`, audited against `bridge_macos.h`).
 - [`pkg/webview2`](pkg/webview2/package.blood) (`vasa.webview2`): Windows Win32 + Microsoft Edge `WebView2` backend (`WebView2`, pure C11 COM vtable `bridge_win.c`, audited against `bridge_win.h`).
 - [`app/vasa`](app/vasa/package.blood) (`vasa`, entry `vasa.cli.main`): Project CLI (`vasa new`, `vasa doctor`, `vasa gen`, `vasa dev`, `vasa build`).
-- [`examples/hello_vasa`](examples/hello_vasa/README.md): Multi-file HTML/CSS/ES-module desktop app served via `vasa://localhost/`, wired cross-platform via `std.os.target()` to `@derive(vasa.core.Api)` (`HelloApi`) and `vasa gen` bindings.
+- [`examples/hello_vasa`](examples/hello_vasa/README.md): Minimal multi-file HTML/CSS/ES-module desktop app served via `vasa://localhost/`, wired cross-platform via `std.os.target()` to `@derive(vasa.core.Api)` (`HelloApi`) and `vasa gen` bindings.
+- [`examples/vasa_studio`](examples/vasa_studio/README.md): Full-featured 2-window workspace + Telemetry Inspector app showcasing `AppLoop.open_api_window`, native Open/Save/Folder dialogs, OS clipboard sync, OS app directories, dynamic window controls, origin-gated navigation ACLs, and `@derive(vasa.core.Event)` typed event streaming (`onWorkspaceStateEvent` / `onTelemetryLogEvent`).
 
 See [`docs/architecture.md`](docs/architecture.md) for IPC protocol details, memory/FFI ownership rules, and security invariants.
 
@@ -46,10 +47,11 @@ Check host WebView dependencies, scaffold a project, regenerate UI assets/bindin
 ./vasa build hello_vasa.main --manifest examples/hello_vasa/package.blood --src examples/hello_vasa/src --ui examples/hello_vasa/ui --name hello_vasa
 ```
 
-Run the included desktop app example (requires a desktop session / display):
+Run the included desktop app examples (requires a desktop session / display):
 
 ```sh
 blood run hello_vasa.main
+blood run vasa_studio.main
 ```
 
 ## Minimal Example

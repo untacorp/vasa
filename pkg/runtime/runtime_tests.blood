@@ -605,3 +605,74 @@ test "AppLoop Phase C window controls, native dialogs, clipboard, and extra Wind
     assert seen.contains("min:false")
     assert seen.len() >= 4u64
 }
+
+@derive(std.Json, vasa.core.Event)
+pub struct BroadcastNotice {
+    pub seq: u64
+    pub source: str
+}
+
+test "AppLoop.broadcast_json delivers typed @derive(vasa.core.Event) scripts to all open windows" {
+    let fake = std.sync.Shared.new_mutex(FakeHostState {
+        next_window_id: 1u64,
+        loop_events: [
+            HostLoopEvent { window_id: vasa.core.WindowId { raw: 1u64 }, kind: .Window(.CloseRequested) },
+            HostLoopEvent { window_id: vasa.core.WindowId { raw: 2u64 }, kind: .Window(.CloseRequested) },
+        ],
+    })
+    defer std.sync.Shared.release_mutex(move fake)
+    let h = fake.share()
+    defer std.sync.Shared.release_mutex(move h)
+    provide { WebViewHost.Fake(h) } {
+        let app = AppLoop.new()?
+        let w1 = app.open_window(
+            vasa.core.WindowConfig { title: "Main", width: 800, height: 600 },
+            .Html("<h1>Main</h1>"),
+            vasa.core.CapabilityPolicy {},
+            [],
+        )?
+        let w2 = app.open_window(
+            vasa.core.WindowConfig { title: "Inspector", width: 420, height: 520 },
+            .Html("<h1>Inspector</h1>"),
+            vasa.core.CapabilityPolicy {},
+            [],
+        )?
+        let ids = app.window_ids()
+        assert ids.len() == 2u64
+        let notice = BroadcastNotice { seq: 7u64, source: "main" }
+        app.broadcast_json(BroadcastNotice.event_name(), notice.event_payload())?
+        app.broadcast_event("ping_ev", "hi")?
+        app.run(
+            { _wid, _nav => vasa.core.NavigationDecision.Allow },
+            { _wid, _cmd, _payload => .Ok("") },
+            { mut a, wid, ev =>
+                if ev is .CloseRequested {
+                    a.close_window(wid)
+                    if a.window_count() == 0u64 {
+                        return .Exit
+                    }
+                }
+                .Continue
+            },
+        )?
+        let _ = w1
+        let _ = w2
+    }
+    fake.with_mutex { st =>
+        let .Some(w1_st) = st.windows.get_view(1u64) else { assert false }
+        let .Some(w2_st) = st.windows.get_view(2u64) else { assert false }
+        assert w1_st.evaled_scripts.len() >= 2u64
+        assert w2_st.evaled_scripts.len() >= 2u64
+        let found_notice = false
+        let found_ping = false
+        for s in w2_st.evaled_scripts {
+            if s.contains("BroadcastNotice") && s.contains("JSON.parse") {
+                found_notice = true
+            }
+            if s.contains("ping_ev") {
+                found_ping = true
+            }
+        }
+        assert found_notice && found_ping
+    }
+}

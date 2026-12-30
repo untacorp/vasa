@@ -1,0 +1,84 @@
+/// Compile-time `@derive(vasa.core.Event)` codegen for typed backend-to-frontend JSON events.
+namespace vasa.core
+
+/// Compiler `@deriver` for `@derive(std.Json, vasa.core.Event)` structs producing:
+/// - `<Struct>.event_name() -> str`
+/// - `<Struct>.event_payload(event: view <Struct>) -> str`
+pub fn derive_event(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        let info = s.defs[0]
+        if info.type_args.len() > 0 || (!info.generic_path.is_empty() && info.generic_path != info.path) {
+            fail std.meta.Refused {
+                field: "",
+                reason: "@derive(vasa.core.Event) does not support generic structs",
+            }
+        }
+        match info.shape {
+            .Struct { .. } => ()
+            _ => {
+                fail std.meta.Refused {
+                    field: "",
+                    reason: "@derive(vasa.core.Event) can only annotate a `struct`",
+                }
+            }
+        }
+
+        let b = std.meta.builder(s)
+        let encode_def = std.meta.declared_use(s, "std.json.encode")?
+        let str_ty = std.meta.push_ty(mut b, .Str)
+        let self_ty = std.meta.push_ty(mut b, .Named { def: s.target, args: [] })
+
+        let name_body = std.meta.str_lit(mut b, info.name)
+        let payload_params: Vec<std.meta.ParamSig> = [
+            std.meta.ParamSig {
+                name: "event",
+                ty: self_ty,
+                convention: .Read,
+                attrs: [],
+                refined: .None,
+            },
+        ]
+        let payload_body = std.meta.push_expr(
+            mut b,
+            .Call {
+                callee: encode_def,
+                type_args: [self_ty],
+                has_member: false,
+                member: "",
+                args: [std.meta.read_arg(std.meta.param(mut b, 0u32))],
+            },
+        )
+
+        let items: Vec<std.meta.Item> = [
+            .Fn {
+                name: "${info.name}.event_name",
+                params: [],
+                return_type: str_ty,
+                needs: [],
+                overflow: .Default,
+                body: name_body,
+            },
+            .Fn {
+                name: "${info.name}.event_payload",
+                params: payload_params,
+                return_type: str_ty,
+                needs: [],
+                overflow: .Default,
+                body: payload_body,
+            },
+        ]
+        std.meta.items(b, items)
+    } catch {
+        std.meta.Refused { field, reason } => .Refuse { field, reason }
+    }
+}
+
+@deriver(
+    derive_event,
+    outputs: [
+        "fn {T}.event_name",
+        "fn {T}.event_payload",
+    ],
+    uses: [std.json.encode],
+)
+pub trait Event {}

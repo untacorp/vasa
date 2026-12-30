@@ -1,0 +1,180 @@
+/// Headless integration tests for Vasa Studio multi-window IPC, typed events, dialogs, clipboard, and nav policy.
+namespace vasa_studio
+
+test "Studio metrics, title sanitization, and @derive(vasa.core.Event) payloads encode accurately" {
+    let m = compute_doc_metrics("a—b\nline two")
+    assert m.chars == 12u64
+    assert m.words == 3u64
+    assert m.lines == 2u64
+
+    assert sanitize_dialog_default_name("Notes: Part 1*?", "Untitled.md") == "Notes_ Part 1__"
+    assert sanitize_dialog_default_name("..", "Untitled.md") == "Untitled.md"
+
+    let st_ev = WorkspaceStateEvent {
+        doc_title: "note.md",
+        body: "abc",
+        active_path: .Some("notes/note.md"),
+        last_folder: .None,
+        clipboard_preview: .None,
+        always_on_top: false,
+        inspector_open: true,
+        dirty: true,
+        chars: 3u64,
+        words: 1u64,
+        lines: 1u64,
+        seq: 2u64,
+        doc_epoch: 1u64,
+    }
+    assert WorkspaceStateEvent.event_name() == "WorkspaceStateEvent"
+    assert st_ev.event_payload().contains("\"doc_title\":\"note.md\"")
+
+    let log_ev = TelemetryLogEvent { seq: 1u64, kind: "boot", detail: "ok", window_tag: "host" }
+    assert TelemetryLogEvent.event_name() == "TelemetryLogEvent"
+    assert log_ev.event_payload().contains("\"kind\":\"boot\"")
+}
+
+test "Vasa Studio multi-window AppLoop drives dialogs, clipboard, window controls, and typed event broadcasts" {
+    let save_path = "studio-work/note.md"
+    let fake = std.sync.Shared.new_mutex(vasa.runtime.FakeHostState {
+        next_window_id: 1u64,
+        clipboard_text: .Some(" pasted-line"),
+        dialog_open_results: [.Some(save_path.clone())],
+        dialog_save_results: [.Some(save_path.clone())],
+        dialog_folder_results: [.Some("studio-work")],
+        loop_events: [
+            vasa.runtime.HostLoopEvent {
+                window_id: vasa.core.WindowId { raw: 1u64 },
+                kind: .NavigationRequest(vasa.core.NavigationRequest {
+                    uri: "https://github.com/untacorp/vasa",
+                    kind: .Navigation,
+                }),
+            },
+            vasa.runtime.HostLoopEvent {
+                window_id: vasa.core.WindowId { raw: 1u64 },
+                kind: .NavigationRequest(vasa.core.NavigationRequest {
+                    uri: "https://evil.example/phish",
+                    kind: .Navigation,
+                }),
+            },
+            vasa.runtime.HostLoopEvent {
+                window_id: vasa.core.WindowId { raw: 1u64 },
+                kind: .Ipc(vasa.core.IpcMessage {
+                    raw_json: r#"{"id":1,"cmd":"update_draft","payload":"{\"title\":\"Plan: 1.md\",\"body\":\"Hello Studio\"}"}"#,
+                    origin_uri: "vasa://localhost/index.html",
+                    nav_id: 1u64,
+                }),
+            },
+            vasa.runtime.HostLoopEvent {
+                window_id: vasa.core.WindowId { raw: 1u64 },
+                kind: .Ipc(vasa.core.IpcMessage {
+                    raw_json: r#"{"id":2,"cmd":"clipboard_copy","payload":"{\"text\":\"copied-from-studio\"}"}"#,
+                    origin_uri: "vasa://localhost/index.html",
+                    nav_id: 1u64,
+                }),
+            },
+            vasa.runtime.HostLoopEvent {
+                window_id: vasa.core.WindowId { raw: 1u64 },
+                kind: .Ipc(vasa.core.IpcMessage {
+                    raw_json: r#"{"id":3,"cmd":"request_save_file","payload":""}"#,
+                    origin_uri: "vasa://localhost/index.html",
+                    nav_id: 1u64,
+                }),
+            },
+            vasa.runtime.HostLoopEvent {
+                window_id: vasa.core.WindowId { raw: 1u64 },
+                kind: .Ipc(vasa.core.IpcMessage {
+                    raw_json: r#"{"id":4,"cmd":"clipboard_paste","payload":""}"#,
+                    origin_uri: "vasa://localhost/index.html",
+                    nav_id: 1u64,
+                }),
+            },
+            vasa.runtime.HostLoopEvent {
+                window_id: vasa.core.WindowId { raw: 1u64 },
+                kind: .Ipc(vasa.core.IpcMessage {
+                    raw_json: r#"{"id":5,"cmd":"control_window","payload":"{\"action\":\"always_on_top\",\"flag\":true}"}"#,
+                    origin_uri: "vasa://localhost/index.html",
+                    nav_id: 1u64,
+                }),
+            },
+            vasa.runtime.HostLoopEvent {
+                window_id: vasa.core.WindowId { raw: 1u64 },
+                kind: .Ipc(vasa.core.IpcMessage {
+                    raw_json: r#"{"id":6,"cmd":"request_open_folder","payload":""}"#,
+                    origin_uri: "vasa://localhost/index.html",
+                    nav_id: 1u64,
+                }),
+            },
+            vasa.runtime.HostLoopEvent {
+                window_id: vasa.core.WindowId { raw: 1u64 },
+                kind: .Ipc(vasa.core.IpcMessage {
+                    raw_json: r#"{"id":7,"cmd":"request_open_file","payload":""}"#,
+                    origin_uri: "vasa://localhost/index.html",
+                    nav_id: 1u64,
+                }),
+            },
+            // Closing Inspector keeps Main running cleanly.
+            vasa.runtime.HostLoopEvent {
+                window_id: vasa.core.WindowId { raw: 2u64 },
+                kind: .Window(.CloseRequested),
+            },
+            // Closing Main shuts down remaining windows and exits.
+            vasa.runtime.HostLoopEvent {
+                window_id: vasa.core.WindowId { raw: 1u64 },
+                kind: .Window(.CloseRequested),
+            },
+        ],
+    })
+    defer std.sync.Shared.release_mutex(move fake)
+    let h = fake.share()
+    defer std.sync.Shared.release_mutex(move h)
+
+    let store = std.sync.Shared.new_mutex(StudioRuntimeState {
+        app_data_dir: "/tmp/vasa-data",
+        app_config_dir: "/tmp/vasa-cfg",
+    })
+    defer std.sync.Shared.release_mutex(move store)
+    let sh = store.share()
+    defer std.sync.Shared.release_mutex(move sh)
+
+    let assets = bundled_assets()
+    provide {
+        std.sys.MemFs,
+        vasa.runtime.WebViewHost.Fake(h),
+        StudioApi.Live(sh),
+        StudioApi.ApiRouter,
+    } {
+        std.sys.Fs.make_dir_all("studio-work")?
+        run_studio_with_store(store, assets, true)?
+        let disk_saved = std.sys.Fs.read_text(save_path)?
+        assert disk_saved == "Hello Studio"
+    }
+
+    store.with_mutex { st =>
+        assert !st.inspector_open
+        assert st.always_on_top
+        assert (st.last_folder ?? "") == "studio-work"
+        assert (st.active_path ?? "") == save_path
+        // Last open_file reloaded disk_saved ("Hello Studio"), replacing in-memory clipboard append cleanly!
+        assert st.body == "Hello Studio"
+        assert st.logs.len() >= 5u64
+    }
+
+    fake.with_mutex { host =>
+        let .Some(w1) = host.windows.get_view(1u64) else { assert false }
+        let .Some(w2) = host.windows.get_view(2u64) else { assert false }
+        assert w1.always_on_top
+        assert w1.nav_decisions.len() == 2u64
+        assert (w1.nav_decisions[0].1 is .OpenExternal) && (w1.nav_decisions[1].1 is .Deny)
+        let saw_ws_event = false
+        let saw_telemetry = false
+        for js in w2.evaled_scripts {
+            if js.contains("WorkspaceStateEvent") {
+                saw_ws_event = true
+            }
+            if js.contains("TelemetryLogEvent") {
+                saw_telemetry = true
+            }
+        }
+        assert saw_ws_event && saw_telemetry
+    }
+}

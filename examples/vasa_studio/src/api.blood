@@ -1,0 +1,255 @@
+/// Studio runtime state, deferred host action queue, and `@derive(vasa.core.Api)` IPC service.
+namespace vasa_studio
+
+/// Native desktop action queued by synchronous IPC handlers and executed outside mutexes by `AppLoop`.
+pub enum PendingAction {
+    OpenFileDialog
+    SaveFileDialog
+    OpenFolderDialog
+    CopyClipboard(str)
+    PasteClipboard
+    WindowControl { action: str, flag: bool }
+    ToggleInspector
+    NewDocument
+    BroadcastState
+}
+
+@derive(Copy)
+pub struct DocMetrics {
+    pub chars: u64
+    pub words: u64
+    pub lines: u64
+}
+
+/// Unicode scalar character, word, and line counter for live editor telemetry.
+pub fn compute_doc_metrics(body: str) -> DocMetrics {
+    let chars = 0u64
+    let lines = if body.is_empty() { 0u64 } else { 1u64 }
+    let words = 0u64
+    let in_word = false
+    for b in std.bytes.of_str(body) {
+        if (b & 0xc0u8) != 0x80u8 {
+            chars += 1u64
+        }
+        if b == '\n' {
+            lines += 1u64
+        }
+        let is_ws = b == ' ' || b == '\t' || b == '\n' || b == '\r'
+        if is_ws {
+            in_word = false
+        } else if !in_word {
+            in_word = true
+            words += 1u64
+        }
+    }
+    DocMetrics { chars, words, lines }
+}
+
+pub struct StudioRuntimeState {
+    pub doc_title: str = "Untitled.md"
+    pub body: str = "# Vasa Studio\n\nWelcome to a real multi-window Blood 0.0.25 + WebView desktop workspace.\n\n- Native File Open / Save / Folder dialogs\n- OS Clipboard sync\n- Live multi-window `@derive(vasa.core.Event)` telemetry\n- Dynamic window controls & origin-gated navigation\n"
+    pub active_path: Option<str> = .None
+    pub last_folder: Option<str> = .None
+    pub app_data_dir: str = ""
+    pub app_config_dir: str = ""
+    pub clipboard_preview: Option<str> = .None
+    pub always_on_top: bool = false
+    pub inspector_open: bool = true
+    pub dirty: bool = false
+    pub seq: u64 = 1u64
+    pub doc_epoch: u64 = 1u64
+    pub log_seq: u64 = 0u64
+    pub logs: Vec<TelemetryLogEvent> = []
+    pub pending_events: Vec<TelemetryLogEvent> = []
+    pub pending_actions: Vec<PendingAction> = []
+}
+
+/// Appends a bounded telemetry log entry (retaining at most 120 items in memory) and queues broadcast.
+pub fn StudioRuntimeState.push_log(mut st: StudioRuntimeState, kind: str, detail: str, window_tag: str) {
+    st.log_seq += 1u64
+    let ev = TelemetryLogEvent {
+        seq: st.log_seq,
+        kind: kind.clone(),
+        detail: detail.clone(),
+        window_tag: window_tag.clone(),
+    }
+    if st.logs.len() >= 120u64 {
+        st.logs.reverse()
+        let _ = (try st.logs.pop()).ok()
+        st.logs.reverse()
+    }
+    st.logs.push(ev.clone())
+    st.pending_events.push(ev)
+}
+
+pub fn StudioRuntimeState.to_snapshot(st: view StudioRuntimeState) -> StudioSnapshot {
+    let m = compute_doc_metrics(st.body)
+    StudioSnapshot {
+        doc_title: st.doc_title.clone(),
+        body: st.body.clone(),
+        active_path: st.active_path.clone(),
+        last_folder: st.last_folder.clone(),
+        app_data_dir: st.app_data_dir.clone(),
+        app_config_dir: st.app_config_dir.clone(),
+        clipboard_preview: st.clipboard_preview.clone(),
+        always_on_top: st.always_on_top,
+        inspector_open: st.inspector_open,
+        dirty: st.dirty,
+        chars: m.chars,
+        words: m.words,
+        lines: m.lines,
+        seq: st.seq,
+        doc_epoch: st.doc_epoch,
+    }
+}
+
+pub fn StudioRuntimeState.to_state_event(st: view StudioRuntimeState) -> WorkspaceStateEvent {
+    let m = compute_doc_metrics(st.body)
+    WorkspaceStateEvent {
+        doc_title: st.doc_title.clone(),
+        body: st.body.clone(),
+        active_path: st.active_path.clone(),
+        last_folder: st.last_folder.clone(),
+        clipboard_preview: st.clipboard_preview.clone(),
+        always_on_top: st.always_on_top,
+        inspector_open: st.inspector_open,
+        dirty: st.dirty,
+        chars: m.chars,
+        words: m.words,
+        lines: m.lines,
+        seq: st.seq,
+        doc_epoch: st.doc_epoch,
+    }
+}
+
+pub fn pop_pending_actions(mut st: StudioRuntimeState) -> Vec<PendingAction> {
+    std.mem.replace(mut st.pending_actions, [])
+}
+
+pub fn pop_pending_telemetry(mut st: StudioRuntimeState) -> Vec<TelemetryLogEvent> {
+    std.mem.replace(mut st.pending_events, [])
+}
+
+@derive(vasa.core.Api)
+pub service StudioApi {
+    /// Returns the complete current workspace state and OS directory paths.
+    fn get_snapshot() -> StudioSnapshot;
+    /// Returns buffered telemetry entries for the Inspector window.
+    fn get_logs() -> Vec<TelemetryLogEvent>;
+    /// Updates the live document draft and broadcasts updated metrics to all open windows.
+    fn update_draft(draft: DraftUpdate) -> StudioSnapshot;
+    /// Resets the editor to a fresh untitled buffer.
+    fn new_document() -> StudioSnapshot;
+    /// Opens a native OS Open File dialog and loads the selected file into the studio workspace.
+    fn request_open_file() -> str;
+    /// Opens a native OS Save File dialog and writes the current draft to disk.
+    fn request_save_file() -> str;
+    /// Opens a native OS folder picker to choose a workspace directory.
+    fn request_open_folder() -> str;
+    /// Writes text to the native OS clipboard.
+    fn clipboard_copy(req: ClipboardWriteReq) -> str;
+    /// Reads plain text from the native OS clipboard and syncs preview state.
+    fn clipboard_paste() -> str;
+    /// Dispatches native window actions (`center`, `minimize`, `maximize`, `unmaximize`, `always_on_top`, `toggle_inspector`, `focus_main`).
+    fn control_window(req: WindowControlReq) -> str;
+    /// Clears accumulated telemetry entries.
+    fn clear_logs() -> Vec<TelemetryLogEvent>;
+}
+
+pub layer StudioApi.Live(store: std.sync.Shared<std.sync.Mutex<StudioRuntimeState>>): StudioApi {
+    fn get_snapshot() -> StudioSnapshot {
+        store.with_mutex { st => st.to_snapshot() }
+    }
+
+    fn get_logs() -> Vec<TelemetryLogEvent> {
+        store.with_mutex { st =>
+            let out: Vec<TelemetryLogEvent> = []
+            for item in st.logs {
+                out.push(item.clone())
+            }
+            out
+        }
+    }
+
+    fn update_draft(draft: DraftUpdate) -> StudioSnapshot {
+        store.with_mutex { mut st =>
+            st.doc_title = if draft.title.trim().is_empty() { "Untitled.md" } else { draft.title.clone() }
+            st.body = draft.body.clone()
+            st.dirty = true
+            st.seq += 1u64
+            st.pending_actions.push(.BroadcastState)
+            st.to_snapshot()
+        }
+    }
+
+    fn new_document() -> StudioSnapshot {
+        store.with_mutex { mut st =>
+            st.doc_title = "Untitled.md"
+            st.body = ""
+            st.active_path = .None
+            st.dirty = false
+            st.seq += 1u64
+            st.doc_epoch += 1u64
+            st.push_log("doc", "Created new empty buffer", "main")
+            st.pending_actions.push(.NewDocument)
+            st.to_snapshot()
+        }
+    }
+
+    fn request_open_file() -> str {
+        store.with_mutex { mut st =>
+            st.pending_actions.push(.OpenFileDialog)
+            "queued"
+        }
+    }
+
+    fn request_save_file() -> str {
+        store.with_mutex { mut st =>
+            st.pending_actions.push(.SaveFileDialog)
+            "queued"
+        }
+    }
+
+    fn request_open_folder() -> str {
+        store.with_mutex { mut st =>
+            st.pending_actions.push(.OpenFolderDialog)
+            "queued"
+        }
+    }
+
+    fn clipboard_copy(req: ClipboardWriteReq) -> str {
+        store.with_mutex { mut st =>
+            st.pending_actions.push(.CopyClipboard(req.text.clone()))
+            "queued"
+        }
+    }
+
+    fn clipboard_paste() -> str {
+        store.with_mutex { mut st =>
+            st.pending_actions.push(.PasteClipboard)
+            "queued"
+        }
+    }
+
+    fn control_window(req: WindowControlReq) -> str {
+        store.with_mutex { mut st =>
+            let act = req.action.clone()
+            if act == "toggle_inspector" {
+                st.pending_actions.push(.ToggleInspector)
+            } else {
+                st.pending_actions.push(.WindowControl { action: act, flag: req.flag })
+            }
+            "queued"
+        }
+    }
+
+    fn clear_logs() -> Vec<TelemetryLogEvent> {
+        store.with_mutex { mut st =>
+            st.logs = []
+            st.pending_events = []
+            st.push_log("telemetry", "Cleared telemetry log stream", "inspector")
+            st.pending_actions.push(.BroadcastState)
+            []
+        }
+    }
+}

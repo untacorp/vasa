@@ -1,0 +1,15 @@
+Package {
+    name: "vasa_studio"
+    version: "0.1.0"
+    src: "src"
+    entry: "vasa_studio.main"
+    caps: [.Stdio, .Fs, .Env]
+    test_caps: [.Stdio, .Fs, .Env]
+    deps: [
+        Dep { name: "vasa.core" }
+        Dep { name: "vasa.runtime" }
+        Dep { name: "vasa.webkit", allow_ffi: true }
+        Dep { name: "vasa.wkwebview", allow_ffi: true }
+        Dep { name: "vasa.webview2", allow_ffi: true }
+    ]
+}

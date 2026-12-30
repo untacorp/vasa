@@ -1,0 +1,65 @@
+/// Typed IPC contracts and host-to-frontend `@derive(vasa.core.Event)` structs for Vasa Studio.
+namespace vasa_studio
+
+@derive(std.Json, Eq, Show)
+pub struct DraftUpdate {
+    pub title: str
+    pub body: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct ClipboardWriteReq {
+    pub text: str
+}
+
+@derive(std.Json, Eq, Show)
+pub struct WindowControlReq {
+    pub action: str
+    pub flag: bool = false
+}
+
+@derive(std.Json, Eq, Show)
+pub struct StudioSnapshot {
+    pub doc_title: str
+    pub body: str
+    pub active_path: Option<str>
+    pub last_folder: Option<str>
+    pub app_data_dir: str
+    pub app_config_dir: str
+    pub clipboard_preview: Option<str>
+    pub always_on_top: bool
+    pub inspector_open: bool
+    pub dirty: bool
+    pub chars: u64
+    pub words: u64
+    pub lines: u64
+    pub seq: u64
+    pub doc_epoch: u64
+}
+
+/// Real-time workspace snapshot broadcast to all open Studio & Inspector windows.
+@derive(std.Json, vasa.core.Event, Eq, Show)
+pub struct WorkspaceStateEvent {
+    pub doc_title: str
+    pub body: str
+    pub active_path: Option<str>
+    pub last_folder: Option<str>
+    pub clipboard_preview: Option<str>
+    pub always_on_top: bool
+    pub inspector_open: bool
+    pub dirty: bool
+    pub chars: u64
+    pub words: u64
+    pub lines: u64
+    pub seq: u64
+    pub doc_epoch: u64
+}
+
+/// Structured lifecycle, navigation, dialog, and clipboard telemetry entry streamed to the Inspector.
+@derive(std.Json, vasa.core.Event, Eq, Show)
+pub struct TelemetryLogEvent {
+    pub seq: u64
+    pub kind: str
+    pub detail: str
+    pub window_tag: str
+}

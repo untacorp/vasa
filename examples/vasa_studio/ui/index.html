@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>Vasa Studio — Multi-Window Workspace</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body class="studio-body">
+  <header class="topbar">
+    <div class="brand">
+      <span class="badge">VASA</span>
+      <input id="doc-title" class="title-input" type="text" value="Untitled.md" aria-label="Document title">
+      <span id="dirty-pill" class="pill muted">clean</span>
+    </div>
+    <div class="toolbar">
+      <button id="btn-new" class="btn secondary" title="Reset editor buffer">New</button>
+      <button id="btn-open" class="btn secondary" title="Open file via OS dialog">Open...</button>
+      <button id="btn-save" class="btn primary" title="Save file via OS dialog">Save...</button>
+      <button id="btn-folder" class="btn secondary" title="Choose workspace directory">Folder...</button>
+      <button id="btn-inspector" class="btn accent" title="Toggle Telemetry Inspector window">Inspector</button>
+    </div>
+  </header>
+
+  <section class="subbar">
+    <div class="win-controls">
+      <span class="label">Window:</span>
+      <button id="win-center" class="chip">Center</button>
+      <button id="win-max" class="chip">Maximize</button>
+      <button id="win-unmax" class="chip">Restore</button>
+      <button id="win-min" class="chip">Minimize</button>
+      <button id="win-top" class="chip" aria-pressed="false">Always on Top: Off</button>
+    </div>
+    <div class="clip-controls">
+      <span class="label">Clipboard:</span>
+      <button id="clip-copy" class="chip">Copy Draft</button>
+      <button id="clip-paste" class="chip">Paste</button>
+      <a class="nav-link" href="https://github.com/untacorp/vasa">Docs (External)</a>
+      <a class="nav-link danger" href="https://example.invalid/">Blocked URL</a>
+    </div>
+  </section>
+
+  <main class="workspace-grid">
+    <section class="editor-pane">
+      <textarea id="editor" spellcheck="false" aria-label="Workspace markdown editor"></textarea>
+    </section>
+
+    <aside class="sidebar">
+      <div class="panel">
+        <h2>Document Telemetry</h2>
+        <dl class="kv">
+          <dt>Chars</dt><dd id="m-chars">0</dd>
+          <dt>Words</dt><dd id="m-words">0</dd>
+          <dt>Lines</dt><dd id="m-lines">0</dd>
+          <dt>Sync Seq</dt><dd id="m-seq">1</dd>
+        </dl>
+      </div>
+
+      <div class="panel">
+        <h2>Native Paths</h2>
+        <div class="path-item"><span class="k">Active File:</span> <code id="p-file">—</code></div>
+        <div class="path-item"><span class="k">Workspace:</span> <code id="p-folder">—</code></div>
+        <div class="path-item"><span class="k">App Data:</span> <code id="p-data">—</code></div>
+        <div class="path-item"><span class="k">App Config:</span> <code id="p-config">—</code></div>
+      </div>
+
+      <div class="panel">
+        <h2>Clipboard Preview</h2>
+        <pre id="clip-preview" class="preview">(empty)</pre>
+      </div>
+    </aside>
+  </main>
+
+  <footer class="statusbar">
+    <span id="status-msg">Ready on vasa://localhost</span>
+    <span id="inspector-badge">Inspector: Open</span>
+  </footer>
+
+  <script type="module" src="/app.js"></script>
+</body>
+</html>

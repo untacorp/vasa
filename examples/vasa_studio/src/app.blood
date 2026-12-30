@@ -1,0 +1,611 @@
+/// Multi-window runtime orchestration, OS dialogs, clipboard, navigation ACLs, and entrypoint for Vasa Studio.
+namespace vasa_studio
+
+pub fn main_window_config() -> vasa.core.WindowConfig {
+    vasa.core.WindowConfig {
+        title: "Vasa Studio — Multi-Window Workspace",
+        width: 980,
+        height: 660,
+        min_width: .Some(700),
+        min_height: .Some(460),
+        devtools: true,
+    }
+}
+
+pub fn inspector_window_config() -> vasa.core.WindowConfig {
+    vasa.core.WindowConfig {
+        title: "Vasa Studio — Telemetry Inspector",
+        width: 440,
+        height: 620,
+        min_width: .Some(340),
+        min_height: .Some(360),
+        devtools: true,
+    }
+}
+
+pub fn init_studio_state() -> StudioRuntimeState needs { std.sys.Env } {
+    let dir_warnings: Vec<str> = []
+    let data_dir = vasa.core.app_data_dir("com.untacorp.vasa_studio") catch {
+        err => {
+            dir_warnings.push("app_data_dir fallback: ${vasa.core.Error.describe(err)}")
+            ".vasa-studio/data"
+        }
+    }
+    let cfg_dir = vasa.core.app_config_dir("com.untacorp.vasa_studio") catch {
+        err => {
+            dir_warnings.push("app_config_dir fallback: ${vasa.core.Error.describe(err)}")
+            ".vasa-studio/config"
+        }
+    }
+    let st = StudioRuntimeState {
+        app_data_dir: data_dir,
+        app_config_dir: cfg_dir,
+    }
+    st.push_log("boot", "Initialized Vasa Studio workspace & Inspector", "host")
+    for w in dir_warnings {
+        st.push_log("warn", w, "host")
+    }
+    st
+}
+
+priv fn file_leaf_or(path: str, fallback: str) -> str {
+    let leaf = (try std.path.file_name(path)).ok() ?? ""
+    if leaf.is_empty() { fallback } else { leaf }
+}
+
+/// Sanitizes an arbitrary document title into a safe OS file dialog `default_name`.
+pub fn sanitize_dialog_default_name(title: str, fallback: str) -> str {
+    let leaf = file_leaf_or(title.trim(), fallback)
+    let out = std.bytes.Bytes.with_capacity(leaf.len())
+    for b in std.bytes.of_str(leaf) {
+        let unsafe = b < 0x20u8
+            || b == 0x7fu8
+            || b == '/'
+            || b == '\\'
+            || b == ':'
+            || b == '*'
+            || b == '?'
+            || b == '"'
+            || b == '<'
+            || b == '>'
+            || b == '|'
+        if unsafe {
+            out.push_byte('_')
+        } else {
+            out.push_byte(b)
+        }
+    }
+    let clean = out.to_str() catch {
+        std.Malformed => return fallback.clone()
+    }
+    let trimmed = "${clean.trim()}"
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        fallback.clone()
+    } else {
+        trimmed
+    }
+}
+
+priv fn broadcast_updates(
+    app: vasa.runtime.AppLoop,
+    store: std.sync.Shared<std.sync.Mutex<StudioRuntimeState>>,
+) needs { vasa.runtime.WebViewHost } {
+    let (state_ev, events) = store.with_mutex { mut st =>
+        (st.to_state_event(), pop_pending_telemetry(mut st))
+    }
+    app.broadcast_json(WorkspaceStateEvent.event_name(), state_ev.event_payload()) catch {
+        err => {
+            store.with_mutex { mut st =>
+                st.push_log("warn", "State broadcast warning: ${vasa.core.Error.describe(err)}", "host")
+            }
+            return
+        }
+    }
+    for ev in events {
+        app.broadcast_json(TelemetryLogEvent.event_name(), ev.event_payload()) catch {
+            err => {
+                store.with_mutex { mut st =>
+                    st.push_log("warn", "Telemetry broadcast warning: ${vasa.core.Error.describe(err)}", "host")
+                }
+                return
+            }
+        }
+    }
+}
+
+priv fn handle_open_file_dialog(
+    app: vasa.runtime.AppLoop,
+    store: std.sync.Shared<std.sync.Mutex<StudioRuntimeState>>,
+    main_wid: vasa.core.WindowId,
+) needs { vasa.runtime.WebViewHost, std.sys.Fs } {
+    let default_dir = store.with_mutex { st => st.last_folder.clone() }
+    let options = vasa.core.FileDialogOptions {
+        title: .Some("Open Document"),
+        default_directory: default_dir,
+        filters: [
+            vasa.core.FileFilter { name: "Notes & Text", extensions: ["md", "txt", "json"] },
+        ],
+    }
+    let picked = app.open_file(main_wid, options) catch {
+        err => {
+            store.with_mutex { mut st =>
+                st.push_log("error", "Open dialog failed: ${vasa.core.Error.describe(err)}", "main")
+            }
+            return
+        }
+    }
+    match picked {
+        .Some(path) => {
+            let content = std.sys.Fs.read_text(path) catch {
+                std.sys.IoError { kind, .. } => {
+                    store.with_mutex { mut st =>
+                        st.push_log("error", "Read failed for `${path}`: ${kind}", "main")
+                    }
+                    return
+                }
+                std.Malformed => {
+                    store.with_mutex { mut st =>
+                        st.push_log("error", "Non-UTF8 file rejected: `${path}`", "main")
+                    }
+                    return
+                }
+            }
+            store.with_mutex { mut st =>
+                st.active_path = .Some(path.clone())
+                st.doc_title = file_leaf_or(path, "Opened.txt")
+                st.body = content
+                st.dirty = false
+                st.seq += 1u64
+                st.doc_epoch += 1u64
+                st.push_log("file_open", "Loaded `${path}`", "main")
+            }
+        }
+        .None => {
+            store.with_mutex { mut st =>
+                st.push_log("file_open", "Open dialog cancelled", "main")
+            }
+        }
+    }
+}
+
+priv fn handle_save_file_dialog(
+    app: vasa.runtime.AppLoop,
+    store: std.sync.Shared<std.sync.Mutex<StudioRuntimeState>>,
+    main_wid: vasa.core.WindowId,
+) needs { vasa.runtime.WebViewHost, std.sys.Fs } {
+    let (default_dir, default_name, body) = store.with_mutex { st =>
+        (st.last_folder.clone(), st.doc_title.clone(), st.body.clone())
+    }
+    let safe_name = sanitize_dialog_default_name(default_name, "Untitled.md")
+    let options = vasa.core.FileDialogOptions {
+        title: .Some("Save Document"),
+        default_directory: default_dir,
+        default_name: .Some(safe_name),
+        filters: [
+            vasa.core.FileFilter { name: "Markdown", extensions: ["md", "txt"] },
+        ],
+    }
+    let picked = app.save_file(main_wid, options) catch {
+        err => {
+            store.with_mutex { mut st =>
+                st.push_log("error", "Save dialog failed: ${vasa.core.Error.describe(err)}", "main")
+            }
+            return
+        }
+    }
+    match picked {
+        .Some(path) => {
+            std.sys.write_text(path, body) catch {
+                std.sys.IoError { kind, .. } => {
+                    store.with_mutex { mut st =>
+                        st.push_log("error", "Save failed for `${path}`: ${kind}", "main")
+                    }
+                    return
+                }
+            }
+            store.with_mutex { mut st =>
+                st.active_path = .Some(path.clone())
+                st.doc_title = file_leaf_or(path, "Saved.md")
+                st.dirty = false
+                st.seq += 1u64
+                st.doc_epoch += 1u64
+                st.push_log("file_save", "Saved buffer to `${path}`", "main")
+            }
+        }
+        .None => {
+            store.with_mutex { mut st =>
+                st.push_log("file_save", "Save dialog cancelled", "main")
+            }
+        }
+    }
+}
+
+priv fn handle_open_folder_dialog(
+    app: vasa.runtime.AppLoop,
+    store: std.sync.Shared<std.sync.Mutex<StudioRuntimeState>>,
+    main_wid: vasa.core.WindowId,
+) needs { vasa.runtime.WebViewHost } {
+    let default_dir = store.with_mutex { st => st.last_folder.clone() }
+    let options = vasa.core.FileDialogOptions {
+        title: .Some("Choose Workspace Folder"),
+        default_directory: default_dir,
+    }
+    let picked = app.open_folder(main_wid, options) catch {
+        err => {
+            store.with_mutex { mut st =>
+                st.push_log("error", "Folder dialog failed: ${vasa.core.Error.describe(err)}", "main")
+            }
+            return
+        }
+    }
+    match picked {
+        .Some(folder) => {
+            store.with_mutex { mut st =>
+                st.last_folder = .Some(folder.clone())
+                st.seq += 1u64
+                st.doc_epoch += 1u64
+                st.push_log("folder_pick", "Workspace folder -> `${folder}`", "main")
+            }
+        }
+        .None => {
+            store.with_mutex { mut st =>
+                st.push_log("folder_pick", "Folder picker cancelled", "main")
+            }
+        }
+    }
+}
+
+priv fn apply_window_control(
+    app: vasa.runtime.AppLoop,
+    store: std.sync.Shared<std.sync.Mutex<StudioRuntimeState>>,
+    main_wid: vasa.core.WindowId,
+    action: str,
+    flag: bool,
+) needs { vasa.runtime.WebViewHost } fails { vasa.core.Error } {
+    if action == "center" {
+        app.center(main_wid)?
+        store.with_mutex { mut st => st.push_log("window", "Centered main window", "main") }
+    } else if action == "minimize" {
+        app.minimize(main_wid)?
+        store.with_mutex { mut st => st.push_log("window", "Requested minimize", "main") }
+    } else if action == "maximize" {
+        app.maximize(main_wid)?
+        store.with_mutex { mut st => st.push_log("window", "Maximized main window", "main") }
+    } else if action == "unmaximize" {
+        app.unmaximize(main_wid)?
+        store.with_mutex { mut st => st.push_log("window", "Restored main window", "main") }
+    } else if action == "always_on_top" {
+        app.set_always_on_top(main_wid, flag)?
+        store.with_mutex { mut st =>
+            st.always_on_top = flag
+            st.seq += 1u64
+            st.push_log("window", "always_on_top = ${flag}", "main")
+        }
+    } else if action == "focus_main" {
+        app.focus(main_wid)?
+        store.with_mutex { mut st => st.push_log("window", "Focused main window", "inspector") }
+    } else {
+        store.with_mutex { mut st => st.push_log("window", "Ignored unknown action `${action}`", "host") }
+    }
+}
+
+priv fn handle_window_control(
+    app: vasa.runtime.AppLoop,
+    store: std.sync.Shared<std.sync.Mutex<StudioRuntimeState>>,
+    main_wid: vasa.core.WindowId,
+    action: str,
+    flag: bool,
+) needs { vasa.runtime.WebViewHost } {
+    apply_window_control(app, store, main_wid, action, flag) catch {
+        err => {
+            store.with_mutex { mut st =>
+                st.push_log("error", "Window control `${action}` failed: ${vasa.core.Error.describe(err)}", "host")
+            }
+        }
+    }
+}
+
+priv fn drain_pending_actions(
+    mut app: vasa.runtime.AppLoop,
+    store: std.sync.Shared<std.sync.Mutex<StudioRuntimeState>>,
+    main_wid: vasa.core.WindowId,
+    mut inspector_wid: Option<vasa.core.WindowId>,
+    assets: [vasa.core.StaticAsset],
+) needs { vasa.runtime.WebViewHost, vasa.core.ApiRouter, std.sys.Fs } {
+    let actions = store.with_mutex { mut st => pop_pending_actions(mut st) }
+    if actions.len() == 0u64 {
+        return
+    }
+    for act in actions {
+        match act {
+            .OpenFileDialog => handle_open_file_dialog(app, store, main_wid)
+            .SaveFileDialog => handle_save_file_dialog(app, store, main_wid)
+            .OpenFolderDialog => handle_open_folder_dialog(app, store, main_wid)
+            .CopyClipboard(text) => {
+                let copy_res = try app.clipboard_write_text(main_wid, text.clone())
+                match copy_res {
+                    .Ok(_) => {
+                        store.with_mutex { mut st =>
+                            st.clipboard_preview = .Some(text.clone())
+                            st.seq += 1u64
+                            st.push_log("clipboard_write", "Copied ${text.len()} byte(s) to OS clipboard", "main")
+                        }
+                    }
+                    .Err(err) => {
+                        store.with_mutex { mut st =>
+                            st.push_log("error", "Clipboard write failed: ${vasa.core.Error.describe(err)}", "main")
+                        }
+                    }
+                }
+            }
+            .PasteClipboard => {
+                let clip_res = try app.clipboard_read_text(main_wid)
+                match clip_res {
+                    .Ok(clip_opt) => {
+                        store.with_mutex { mut st =>
+                            st.clipboard_preview = clip_opt.clone()
+                            match clip_opt {
+                                .Some(txt) => {
+                                    st.body.push(txt)
+                                    st.dirty = true
+                                    st.seq += 1u64
+                                    st.doc_epoch += 1u64
+                                    st.push_log("clipboard_read", "Pasted ${txt.len()} byte(s) from OS clipboard", "main")
+                                }
+                                .None => {
+                                    st.push_log("clipboard_read", "OS clipboard had no UTF-8 text", "main")
+                                }
+                            }
+                        }
+                    }
+                    .Err(err) => {
+                        store.with_mutex { mut st =>
+                            st.push_log("error", "Clipboard read failed: ${vasa.core.Error.describe(err)}", "main")
+                        }
+                    }
+                }
+            }
+            .WindowControl { action, flag } => handle_window_control(app, store, main_wid, action, flag)
+            .ToggleInspector => {
+                match inspector_wid {
+                    .Some(iw) => {
+                        app.close_window(iw)
+                        inspector_wid = .None
+                        store.with_mutex { mut st =>
+                            st.inspector_open = false
+                            st.seq += 1u64
+                            st.push_log("inspector", "Closed Telemetry Inspector window", "main")
+                        }
+                    }
+                    .None => {
+                        let open_res = try app.open_api_window(
+                            inspector_window_config(),
+                            .Uri("vasa://localhost/inspector.html"),
+                            assets,
+                        )
+                        match open_res {
+                            .Ok(iw) => {
+                                inspector_wid = .Some(iw)
+                                store.with_mutex { mut st =>
+                                    st.inspector_open = true
+                                    st.seq += 1u64
+                                    st.push_log("inspector", "Opened Telemetry Inspector window", "main")
+                                }
+                            }
+                            .Err(err) => {
+                                store.with_mutex { mut st =>
+                                    st.push_log("error", "Inspector open failed: ${vasa.core.Error.describe(err)}", "main")
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            .NewDocument | .BroadcastState => ()
+        }
+    }
+    broadcast_updates(app, store)
+}
+
+priv fn decide_studio_navigation(
+    store: std.sync.Shared<std.sync.Mutex<StudioRuntimeState>>,
+    main_wid: vasa.core.WindowId,
+    wid: vasa.core.WindowId,
+    req: vasa.core.NavigationRequest,
+) -> vasa.core.NavigationDecision {
+    let win_tag = if wid.raw == main_wid.raw { "main" } else { "inspector" }
+    let norm_origin = vasa.core.extract_origin(req.uri)
+    if norm_origin == "vasa://localhost" {
+        return .Allow
+    }
+    if req.uri == "https://github.com/untacorp/vasa" {
+        store.with_mutex { mut st =>
+            st.push_log("nav_external", "Opened trusted external link `${req.uri}`", win_tag)
+        }
+        return .OpenExternal
+    }
+    store.with_mutex { mut st =>
+        st.push_log("nav_deny", "Blocked navigation to `${req.uri}`", win_tag)
+    }
+    .Deny
+}
+
+priv fn record_window_lifecycle_event(
+    store: std.sync.Shared<std.sync.Mutex<StudioRuntimeState>>,
+    main_wid: vasa.core.WindowId,
+    mut inspector_wid: Option<vasa.core.WindowId>,
+    wid: vasa.core.WindowId,
+    event: vasa.core.WindowEvent,
+) {
+    let tag = if wid.raw == main_wid.raw { "main" } else { "inspector" }
+    match event {
+        .Resized { width, height } => {
+            store.with_mutex { mut st =>
+                st.push_log("resized", "${width}x${height}", tag)
+            }
+        }
+        .Moved { x, y } => {
+            store.with_mutex { mut st =>
+                st.push_log("moved", "x=${x}, y=${y}", tag)
+            }
+        }
+        .Focused(focused) => {
+            store.with_mutex { mut st =>
+                st.push_log("focused", "focused=${focused}", tag)
+            }
+        }
+        .Minimized(minimized) => {
+            store.with_mutex { mut st =>
+                st.push_log("minimized", "minimized=${minimized}", tag)
+            }
+        }
+        .ScaleFactorChanged { scale_factor } => {
+            store.with_mutex { mut st =>
+                st.push_log("scale", "scale_factor=${scale_factor}", tag)
+            }
+        }
+        .Destroyed => {
+            let is_insp = if inspector_wid is .Some(iw) { iw.raw == wid.raw } else { false }
+            if is_insp {
+                inspector_wid = .None
+                store.with_mutex { mut st =>
+                    st.inspector_open = false
+                    st.seq += 1u64
+                    st.push_log("destroyed", "Inspector closed", "inspector")
+                }
+            }
+        }
+        .CloseRequested => ()
+    }
+}
+
+/// Drives the multi-window Vasa Studio event loop with explicit `WebViewHost` and `StudioStore` layers.
+pub fn run_studio_with_store(
+    store: std.sync.Shared<std.sync.Mutex<StudioRuntimeState>>,
+    assets: [vasa.core.StaticAsset],
+    open_inspector_on_start: bool,
+) needs { vasa.runtime.WebViewHost, vasa.core.ApiRouter, std.sys.Fs } fails { vasa.core.Error } {
+    let app = vasa.runtime.AppLoop.new()?
+    defer app.close()
+
+    let main_wid = app.open_api_window(
+        main_window_config(),
+        .Uri("vasa://localhost/index.html"),
+        assets,
+    )?
+    let inspector_wid: Option<vasa.core.WindowId> = if open_inspector_on_start {
+        .Some(app.open_api_window(
+            inspector_window_config(),
+            .Uri("vasa://localhost/inspector.html"),
+            assets,
+        )?)
+    } else {
+        store.with_mutex { mut st => st.inspector_open = false }
+        .None
+    }
+
+    loop {
+        let .Some(evt) = app.next_event { wid, req =>
+            decide_studio_navigation(store, main_wid, wid, req)
+        }? else {
+            break
+        }
+        match evt {
+            .Ipc { window_id, raw_json, origin_uri, nav_id } => {
+                app.reply_ipc(window_id, raw_json, origin_uri, nav_id) { cmd, payload =>
+                    vasa.core.ApiRouter.dispatch(cmd, payload)
+                }?
+                drain_pending_actions(mut app, store, main_wid, mut inspector_wid, assets)
+            }
+            .Window { window_id, event } => {
+                if event is .CloseRequested || (event is .Destroyed && window_id.raw == main_wid.raw) {
+                    if window_id.raw == main_wid.raw {
+                        if inspector_wid is .Some(iw) {
+                            app.close_window(iw)
+                            inspector_wid = .None
+                        }
+                        app.close_window(main_wid)
+                        break
+                    }
+                    if inspector_wid is .Some(iw) {
+                        if window_id.raw == iw.raw {
+                            app.close_window(iw)
+                            inspector_wid = .None
+                            store.with_mutex { mut st =>
+                                st.inspector_open = false
+                                st.seq += 1u64
+                                st.push_log("window", "Inspector closed by user", "inspector")
+                            }
+                            broadcast_updates(app, store)
+                        }
+                    }
+                    if app.window_count() == 0u64 {
+                        break
+                    }
+                    continue
+                }
+                record_window_lifecycle_event(store, main_wid, mut inspector_wid, window_id, event)
+                let has_telemetry = store.with_mutex { st => st.pending_events.len() > 0u64 }
+                if has_telemetry && app.window_count() > 0u64 {
+                    broadcast_updates(app, store)
+                }
+                if app.window_count() == 0u64 {
+                    break
+                }
+            }
+        }
+    }
+}
+
+pub fn run_with_host() -> u8 needs { vasa.runtime.WebViewHost, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let store = std.sync.Shared.new_mutex(init_studio_state())
+    defer std.sync.Shared.release_mutex(move store)
+    let h = store.share()
+    defer std.sync.Shared.release_mutex(move h)
+
+    let assets = bundled_assets()
+    provide {
+        StudioApi.Live(h),
+        StudioApi.ApiRouter,
+    } {
+        run_studio_with_store(store, assets, true) catch {
+            err => {
+                std.sys.Stdio.eprintln("vasa_studio: ${vasa.core.Error.describe(err)}")
+                return 1u8
+            }
+        }
+    }
+    0u8
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.SystemEnv,
+        std.sys.SystemFs,
+        std.sys.SystemStdio,
+    } {
+        if std.os.target() is .Linux {
+            provide {
+                vasa.webkit.cabi.BridgeSys,
+                vasa.webkit.cabi.WebKitSys,
+                vasa.webkit.GtkWebKit,
+            } {
+                run_with_host()
+            }
+        } else if std.os.target() is .MacOs {
+            provide {
+                vasa.wkwebview.cabi.WKBridgeSys,
+                vasa.wkwebview.WKWebView,
+            } {
+                run_with_host()
+            }
+        } else {
+            provide {
+                vasa.webview2.cabi.WebView2Sys,
+                vasa.webview2.WebView2,
+            } {
+                run_with_host()
+            }
+        }
+    }
+}

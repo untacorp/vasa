@@ -582,3 +582,18 @@ test "FileDialogOptions, extra WindowEvent variants, and OS app_data_dir/app_con
     }
     assert bad_id2
 }
+
+@derive(std.Json, Event)
+pub struct DemoProgressEvent {
+    pub step: u32
+    pub label: str
+}
+
+test "derive(vasa.core.Event) emits event_name, event_payload, and valid JS script" {
+    assert DemoProgressEvent.event_name() == "DemoProgressEvent"
+    let ev = DemoProgressEvent { step: 2u32, label: "compile" }
+    let json = ev.event_payload()
+    assert json.contains("\"step\":2") && json.contains("\"label\":\"compile\"")
+    let js = render_emit_json_script(DemoProgressEvent.event_name(), json)?
+    assert js.contains("DemoProgressEvent") && js.contains("JSON.parse")
+}
